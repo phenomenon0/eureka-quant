@@ -1,0 +1,71 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install C11 build & sanitizer dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang
+      - name: Run GCC -Wall -Wextra -Werror unit tests & CLI checks
+        run: |
+          make OUT=/tmp/eureka-quant-build test-gcc
+      - name: Run Clang ASan+UBSan -Wall -Wextra -Werror unit tests & CLI checks
+        run: |
+          make OUT=/tmp/eureka-quant-build test-asan
+      - name: Verify zero build artifacts inside working tree
+        run: |
+          test -z "$(git status --porcelain)"
+          git diff --check
+
+  lean-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan & Lean 4 toolchain
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat lean/lean-toolchain)"
+      - name: Build Lean 4 formal quantization proofs in scratch dir
+        run: |
+          make OUT=/tmp/eureka-quant-build test-lean
+      - name: Verify zero .lake artifacts inside working tree
+        run: |
+          test ! -d lean/.lake
+          test -z "$(git status --porcelain)"
+
+  macos-verify:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Apple clang arm64 C11 + ASan/UBSan tests & CLI checks
+        run: |
+          make OUT=/tmp/eureka-quant-build test-c test-asan
+      - name: Compile Metal quantization shaders (-Wall -Wextra -Werror)
+        run: |
+          make OUT=/tmp/eureka-quant-build test-metal
+      - name: Verify zero build artifacts inside working tree
+        run: |
+          test -z "$(git status --porcelain)"

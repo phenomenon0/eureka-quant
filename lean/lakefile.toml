@@ -1,0 +1,6 @@
+name = "EurekaQuant"
+version = "0.1.0"
+defaultTargets = ["EurekaQuant"]
+
+[[lean_lib]]
+name = "EurekaQuant"

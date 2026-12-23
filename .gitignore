@@ -1,0 +1,39 @@
+# Build artifacts (all builds must target scratch OUT=/tmp/eureka-quant-build)
+/build/
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+*.air
+*.metallib
+*.spv
+*.ptx
+*.cubin
+*.fatbin
+
+# Quantized cartridges & temporary fixtures
+*.eukc
+*.strata
+*.gguf
+*.safetensors
+
+# Lean 4 build cache (never commit .lake inside repo)
+.lake/
+lean/.lake/
+*.olean
+*.ilean
+*.trace
+
+# Python / OS / Editor clutter
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
