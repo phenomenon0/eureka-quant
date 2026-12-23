@@ -1,25 +1,29 @@
 #!/usr/bin/env python3
-"""Multi-Model Raw-BF16 Benchmark Harness for `eureka-quant` (EUQ v2).
+"""Multi-Model Raw-BF16 Benchmark Harness for `eureka-quant` (EUQ v2.1).
 
-Evaluates compiled C11 `eureka-quant` codecs (`libeuq_imix.so`) head-to-head
-against raw BF16, Stock RTN NVFP4 (4.50 bpw), and Published NVFP4 4/6 (4.50 bpw)
-across both W4A16/W4A8 decode and true Blackwell W4A4 activation-quantized
-execution on HuggingFace raw-BF16 checkpoints.
+Evaluates compiled C11 `eureka-quant` codecs (`libeuq_imix.so` / `.dylib`) head-to-head
+against raw BF16, Stock RTN NVFP4 (4.50 bpw), and Published NVFP4 4/6 (4.50 bpw,
+arXiv:2512.02010 §3.1 A/1536 bound) across W4A16/W4A8 weight quantization and
+causal-static train-calibrated W4A4 activation-quantization simulation on
+HuggingFace raw-BF16 checkpoints.
 
-Metrics collected per method (strictly disjoint calibration vs. evaluation):
-  - Calibration: diagonal `imatrix` E[x_j^2] collected ONLY on `wikitext-2-raw-v1` train.
-  - Held-out WikiText-2 test PPL (non-overlapping fixed-length blocks, full test split).
+Metrics collected per method (strictly disjoint splits):
+  - Calibration: diagonal `imatrix` E[x_j^2] and static amax collected ONLY on
+    `wikitext-2-raw-v1/train.txt`.
+  - Fair common SQNR: global energy-ratio unweighted SQNR and held-out
+    activation-weighted SQNR evaluated identically on disjoint `validation.txt`.
+  - Held-out WikiText-2 test PPL, mean predictive entropy, and a matched 4-chunk
+    Wikipedia KL/Top-1/NLL probe vs. BF16.
   - Multi-prompt Logit KL(BF16 || quant), p99 KL, Top-1 agreement, and logit cosine
-    across 5 diverse prompts (teacher-forced over prompt + BF16 greedy trajectory).
-  - Exact quantized parameter count/fraction, effective bpw, GiB, compression ratio,
-    exact memory-bandwidth speedup factors vs. BF16 and vs. NVFP4 (4.50 bpw), and
-    parameter-weighted output SQNR (dB).
-  - Real verbatim greedy prose generation (temp=0, 192 new tokens) on 5 diverse
-    prompts with automated coherence + task checks (U+FFFD, control chars, n-gram
-    repetition loops, exact arithmetic, Python ast.parse()).
+    across 5 diverse prompts starting cleanly at the 1st generated token.
+  - Verbatim greedy prose generation (temp=0, default 512 new tokens) with EOS
+    tracking, coherence checks, strict final-answer arithmetic grading, Python
+    AST parsing, and opt-in `--exec-generated-python` hardened 6-case unit tests.
   - Built-in startup self-tests verifying:
-      (1) Zero-quant W4A4 identity round-trip (s + 1/s + signs + H_16) < 1e-5.
-      (2) PyTorch GPU W4A4 forward hook matches C11 `euq_nvfp4_matmul_w4a4` oracle.
+      (0) 126/126 finite positive UE4M3FN RN-even midpoints vs. C11.
+      (1) Zero-quant W4A4 identity round-trip (rel < 1e-5, abs < 5e-5).
+      (2) Dynamic W4A4 GPU/CPU hook vs. C11 `euq_nvfp4_matmul_w4a4` oracle (>120 dB).
+      (3) C11 scalar-vs-batch API parity (hblk=0) & causal-static future-token invariance.
 """
 
 import argparse
@@ -118,6 +122,7 @@ class EuqNvfp4Opts(ctypes.Structure):
         ("cd_iters", ctypes.c_int),
         ("u_ridge", ctypes.c_float),
         ("global_scale_override", ctypes.c_float),
+        ("orig_k", ctypes.c_uint64),
     ]
 
 
@@ -546,6 +551,7 @@ class GpuW4A4Context:
         s_inv: torch.Tensor | None = None,
         use_h16: bool = False,
         fixed_gs: float | None = None,
+        allow_dynamic_fallback: bool = True,
     ) -> torch.Tensor:
         orig_dtype = x.dtype
         orig_shape = x.shape
@@ -564,9 +570,16 @@ class GpuW4A4Context:
 
         if fixed_gs is not None:
             gs = float(fixed_gs)
-            if gs <= 1e-30:
+            if not math.isfinite(gs) or gs <= 1e-30:
+                if not allow_dynamic_fallback:
+                    raise RuntimeError(f"Invalid static causal W4A4 global_scale={gs!r}")
                 return torch.zeros((*orig_shape[:-1], k_pad), device=x.device, dtype=orig_dtype)
         else:
+            if not allow_dynamic_fallback:
+                raise RuntimeError(
+                    "Static causal W4A4 evaluation requires a resolved positive fixed_gs; "
+                    "dynamic batch-amax fallback is forbidden."
+                )
             x_amax = float(x2d.abs().max().item()) if x2d.numel() > 0 else 0.0
             if x_amax <= 1e-30:
                 return x2d.reshape(*orig_shape[:-1], k_pad).to(orig_dtype)
@@ -653,9 +666,10 @@ class GpuW4A4Context:
 def run_w4a4_self_test(euq: EuqLib, device: torch.device) -> dict:
     """Verify:
       (0) All 126/126 finite positive UE4M3FN midpoints match C11 RN-even bit-for-bit.
-      (1) Zero-quant identity round-trip (s + 1/s + signs + H_16) < 1e-5.
-      (2) GPU W4A4 vs C11 `euq_nvfp4_matmul_w4a4` oracle < 1e-4 & > 130 dB for ALL 3 modes.
-      (3) Zero exporter-vs-benchmark drift (`euq_nvfp4_quantize` vs `batch_quant_dequant`).
+      (1) Zero-quant identity round-trip (s + 1/s + signs + H_16): rel < 1e-5 & abs < 5e-5.
+      (2) Dynamic W4A4 GPU/CPU hook vs C11 `euq_nvfp4_matmul_w4a4` oracle: max_err <= 1e-4 & SQNR >= 120 dB.
+      (3) C11 scalar-vs-batch API parity (`euq_nvfp4_quantize` hblk=0 vs `EUQ_BATCH_EUQ_NVFP4_STOCK`).
+      (4) Causal-static W4A4 future-token invariance & fail-closed rejection of `fixed_gs=None`.
     """
     ctx = GpuW4A4Context(euq, device)
 
@@ -769,11 +783,32 @@ def run_w4a4_self_test(euq: EuqLib, device: torch.device) -> dict:
     if exp_diffs != 0:
         raise RuntimeError(f"Exporter-vs-benchmark drift detected: {exp_diffs}/{w_bat.size} diffs")
 
+    # Test 4: Causal-static W4A4 future-token invariance + fail-closed rejection of dynamic fallback
+    row0 = torch.ones((1, 16), device=device, dtype=torch.float32)
+    row_future = torch.cat([row0, torch.full((1, 16), 1000.0, device=device, dtype=torch.float32)], dim=0)
+    static_gs = 1.0 / (6.0 * 448.0)
+    for mode_chk in ("rtn", "46", "euq_plus"):
+        q_alone = ctx.quantize_act(row0, mode_chk, fixed_gs=static_gs, allow_dynamic_fallback=False)
+        q_with_fut = ctx.quantize_act(row_future, mode_chk, fixed_gs=static_gs, allow_dynamic_fallback=False)[0:1]
+        if not torch.equal(q_alone, q_with_fut):
+            raise RuntimeError(f"Causal-static W4A4 future-token invariance FAILED for {mode_chk}")
+    failed_closed = False
+    try:
+        ctx.quantize_act(row0, "rtn", fixed_gs=None, allow_dynamic_fallback=False)
+    except RuntimeError:
+        failed_closed = True
+    if not failed_closed:
+        raise RuntimeError("Static W4A4 did NOT fail closed when fixed_gs=None and allow_dynamic_fallback=False")
+
     return {
         "e4m3fn_midpoint_parity": f"{mid_matches}/126",
         "identity_zero_quant_max_abs_err": id_max_err,
+        "identity_zero_quant_rel_err": id_rel_err,
+        "w4a4_dynamic_oracle_vs_c11": oracle_stats,
         "w4a4_gpu_vs_c11_oracle": oracle_stats,
+        "c11_scalar_vs_batch_diffs": exp_diffs,
         "exporter_vs_benchmark_diffs": exp_diffs,
+        "causal_static_future_token_invariant": True,
     }
 
 
@@ -1011,7 +1046,7 @@ def collect_imatrix(
             inp = torch.tensor([chunk], dtype=torch.long, device=device)
             model(input_ids=inp, use_cache=False)
             for name, t_dev in lin_ss_dev.items():
-                t_cpu = t_dev.cpu().to(torch.float64)
+                t_cpu = t_dev.detach().cpu().to(torch.float64).clone()
                 if name not in lin_ss:
                     lin_ss[name] = t_cpu
                 else:
@@ -1094,7 +1129,10 @@ def collect_imatrix(
         "source": source_label,
         "n_seqs": n_avail,
         "seq_len": seq_len,
+        "prefix_len": len(pref),
+        "corpus_tokens": n_avail * seq_len,
         "total_tokens": n_avail * seq_len,
+        "total_forward_positions": n_avail * (seq_len + len(pref)),
         "n_recorded_tensors": len(rms_map),
         "n_recorded_amax": len(amax_map),
         "median_cv_d2": round(float(np.median(cvs)), 3) if cvs else 0.0,
@@ -1347,6 +1385,7 @@ class ModelQuantController:
         n_mats = 0
         n_folded_groups = 0
         n_shared_gs_groups = 0
+        codec_hist: dict[int, int] = {}
 
         lin_s_inv: dict[str, torch.Tensor | None] = {}
         exp_s_inv: dict[str, tuple[torch.Tensor | None, torch.Tensor | None]] = {}
@@ -1432,8 +1471,9 @@ class ModelQuantController:
             rms = rms_fit.get(name) if use_calib else None
             alpha_ovr = 0.0 if is_stock_fold else -1.0
             cd_it = 0 if (is_stock_fold or not use_calib) else 2
+            lin_codec = moe_codec if (moe_codec != codec and euq_graph.is_moe_expert_linear_name(name)) else codec
             w_out, s_out, res = self.euq.batch_quant_dequant(
-                w_f32, rms, codec,
+                w_f32, rms, lin_codec,
                 hadamard_blk=hblk,
                 w4a4_mode=1 if is_w4a4 else 0,
                 return_rotated=1 if is_w4a4 else 0,
@@ -1442,6 +1482,7 @@ class ModelQuantController:
                 n_threads=self.threads,
                 alpha_override=alpha_ovr,
             )
+            codec_hist[lin_codec] = codec_hist.get(lin_codec, 0) + 1
             w_gpu = torch.from_numpy(w_out).to(device=self.device, dtype=torch.bfloat16)
             with torch.no_grad():
                 if mod.weight.shape != w_gpu.shape:
@@ -1513,6 +1554,7 @@ class ModelQuantController:
                 tot_bits += np_m * float(res_gu[e].effective_bpw)
                 fit_sqnr_num += np_m * float(res_gu[e].weighted_sqnr_db)
                 alpha_sum += float(res_gu[e].chosen_alpha)
+                codec_hist[moe_codec] = codec_hist.get(moe_codec, 0) + 1
                 n_mats += 1
             del w_gu_all, rms_gu_3d
             gu_t = torch.from_numpy(gu_q).to(device=self.device, dtype=torch.bfloat16)
@@ -1557,6 +1599,7 @@ class ModelQuantController:
                 tot_bits += np_m2 * float(res_dn[e].effective_bpw)
                 fit_sqnr_num += np_m2 * float(res_dn[e].weighted_sqnr_db)
                 alpha_sum += float(res_dn[e].chosen_alpha)
+                codec_hist[moe_codec] = codec_hist.get(moe_codec, 0) + 1
                 n_mats += 1
             del w_dn_all, rms_dn_3d
             dn_t = torch.from_numpy(dn_q).to(device=self.device, dtype=torch.bfloat16)
@@ -1599,15 +1642,26 @@ class ModelQuantController:
 
             use_h16 = (hblk == 16)
             ctx = self.w4a4_ctx
+            pos_vals = [float(v) for v in act_amax_src.values() if float(v) > 1e-30]
+            if not pos_vals:
+                raise RuntimeError(f"Causal static W4A4 calibration yielded zero positive activation maxima for {method}")
+            med_amax = float(np.median(pos_vals))
+
             for name, mod in self.linears:
                 am = float(act_amax_src.get(name, 0.0))
-                f_gs = (am / act_denom) if am > 1e-30 else None
+                if am <= 1e-30:
+                    raise RuntimeError(
+                        f"Missing/zero train.txt activation amax for linear '{name}' under static causal W4A4; "
+                        "refusing non-causal batch-amax fallback."
+                    )
+                f_gs = am / act_denom
                 s_inv = lin_s_inv.get(name)
 
                 def make_w4a4_hook(_act_mode=act_mode, _s_inv=s_inv, _use_h16=use_h16, _f_gs=f_gs):
                     def pre_hook(_m, inputs):
                         xq = ctx.quantize_act(
-                            inputs[0], _act_mode, s_inv=_s_inv, use_h16=_use_h16, fixed_gs=_f_gs
+                            inputs[0], _act_mode, s_inv=_s_inv, use_h16=_use_h16,
+                            fixed_gs=_f_gs, allow_dynamic_fallback=False,
                         )
                         return (xq,) + inputs[1:]
                     return pre_hook
@@ -1618,16 +1672,12 @@ class ModelQuantController:
                 self.orig_expert_forwards[name] = mod.forward
                 s_inv_gu, s_inv_dn = exp_s_inv[name]
                 n_exp = int(mod.num_experts)
-                gs_gu_list = [
-                    (float(act_amax_src.get(f"{name}.gate_up_proj.{e}", 0.0)) / act_denom)
-                    if float(act_amax_src.get(f"{name}.gate_up_proj.{e}", 0.0)) > 1e-30 else None
-                    for e in range(n_exp)
-                ]
-                gs_dn_list = [
-                    (float(act_amax_src.get(f"{name}.down_proj.{e}", 0.0)) / act_denom)
-                    if float(act_amax_src.get(f"{name}.down_proj.{e}", 0.0)) > 1e-30 else None
-                    for e in range(n_exp)
-                ]
+                gu_vals = [float(act_amax_src.get(f"{name}.gate_up_proj.{e}", 0.0)) for e in range(n_exp)]
+                dn_vals = [float(act_amax_src.get(f"{name}.down_proj.{e}", 0.0)) for e in range(n_exp)]
+                gu_layer_fb = max([v for v in gu_vals if v > 1e-30] or [med_amax])
+                dn_layer_fb = max([v for v in dn_vals if v > 1e-30] or [med_amax])
+                gs_gu_list = [(v if v > 1e-30 else gu_layer_fb) / act_denom for v in gu_vals]
+                gs_dn_list = [(v if v > 1e-30 else dn_layer_fb) / act_denom for v in dn_vals]
 
                 def make_exp_forward(
                     m_ref=mod, _act_mode=act_mode, _sgu=s_inv_gu, _sdn=s_inv_dn,
@@ -1647,14 +1697,14 @@ class ModelQuantController:
                             cur_q = ctx.quantize_act(
                                 cur, _act_mode,
                                 s_inv=(_sgu[e] if _sgu is not None else None),
-                                use_h16=_h16, fixed_gs=_gsgu[e],
+                                use_h16=_h16, fixed_gs=_gsgu[e], allow_dynamic_fallback=False,
                             )
                             gate, up = F.linear(cur_q, m_ref.gate_up_proj[e]).chunk(2, dim=-1)
                             act = m_ref.act_fn(gate) * up
                             act_q = ctx.quantize_act(
                                 act, _act_mode,
                                 s_inv=(_sdn[e] if _sdn is not None else None),
-                                use_h16=_h16, fixed_gs=_gsdn[e],
+                                use_h16=_h16, fixed_gs=_gsdn[e], allow_dynamic_fallback=False,
                             )
                             out = F.linear(act_q, m_ref.down_proj[e])
                             out = out * top_k_weights[token_idx, top_k_pos, None]
@@ -1684,6 +1734,10 @@ class ModelQuantController:
             "effective_bpw_quant": round(tot_bits / max(1, tot_params), 4),
             "n_folded_rmsnorm_groups": n_folded_groups,
             "n_shared_global_scale_groups": n_shared_gs_groups,
+            "codec_histogram": {
+                "lm4_count": codec_hist.get(EUQ_BATCH_EUQ_IMIX_LM4, 0) + codec_hist.get(EUQ_BATCH_EUQ_LM4, 0),
+                "q3h_count": codec_hist.get(EUQ_BATCH_EUQ_IMIX_Q3H, 0),
+            },
             "w4a4_act_scale_mode": w4a4_scale_mode,
         }
 
@@ -1742,7 +1796,7 @@ def detect_repetition_loop(text: str) -> tuple[bool, int, str]:
     return is_loop, max_4, " ".join(top_4_gram)
 
 
-def check_prompt_quality(pid: str, text: str) -> tuple[bool, str]:
+def check_prompt_quality(pid: str, text: str, *, exec_generated_python: bool = False) -> tuple[bool, str]:
     low = text.lower()
     if pid == "p1_expository_bandwidth":
         has_bw = ("bandwidth" in low) or ("memory" in low)
@@ -1789,9 +1843,12 @@ def check_prompt_quality(pid: str, text: str) -> tuple[bool, str]:
                 ast_ok = True
             except SyntaxError:
                 ast_ok = False
-        unit_ok, unit_msg = euq_graph.run_merge_intervals_unit_tests(code_str) if ast_ok else (False, "ast_fail")
-        ok = has_def and has_sort and ast_ok and unit_ok and has_time
-        return ok, f"def={has_def} sort={has_sort} ast_ok={ast_ok} unit={unit_ok}({unit_msg}) O_nlogn={has_time}"
+        if exec_generated_python:
+            unit_ok, unit_msg = euq_graph.run_merge_intervals_unit_tests(code_str) if ast_ok else (False, "ast_fail")
+            ok = has_def and has_sort and ast_ok and unit_ok and has_time
+            return ok, f"def={has_def} sort={has_sort} ast_ok={ast_ok} unit={unit_ok}({unit_msg}) O_nlogn={has_time}"
+        ok = has_def and has_sort and ast_ok and has_time
+        return ok, f"def={has_def} sort={has_sort} ast_ok={ast_ok} unit=skipped(enable --exec-generated-python in an isolated container/VM) O_nlogn={has_time}"
 
     return True, ""
 
@@ -1960,6 +2017,8 @@ def eval_prose_and_kl(
     device: torch.device,
     max_new_tokens: int,
     bf16_ref: dict | None,
+    *,
+    exec_generated_python: bool = False,
 ) -> tuple[list[dict], dict, dict | None]:
     """Runs greedy prose generation on 5 prompts + exact teacher-forced KL vs BF16
     starting cleanly at the 1st generated token (`logits[prompt_len - 1]`)."""
@@ -2015,7 +2074,7 @@ def eval_prose_and_kl(
         fffd = text.count("\ufffd")
         ctrl = sum(1 for ch in text if ord(ch) < 32 and ch not in ("\n", "\r", "\t"))
         is_loop, max_4, top_4 = detect_repetition_loop(text)
-        task_ok, task_note = check_prompt_quality(pid, text)
+        task_ok, task_note = check_prompt_quality(pid, text, exec_generated_python=exec_generated_python)
         n_words = len(text.split())
         coherent = (fffd == 0) and (ctrl == 0) and (not is_loop) and (n_words >= 20)
 
@@ -2224,6 +2283,8 @@ def main():
     ap.add_argument("--threads", type=int, default=16, help="OpenMP/pthread threads for libeuq_imix (default: 16)")
     ap.add_argument("--device", default="cuda:0", help="PyTorch device (default: cuda:0)")
     ap.add_argument("--skip-self-test", action="store_true", help="Skip startup W4A4 identity/oracle self-tests")
+    ap.add_argument("--exec-generated-python", action="store_true",
+                    help="Opt-in: execute generated merge_intervals code against 6 unit tests (run inside an isolated container/VM)")
     ap.add_argument("--append-to", default=None, help="Existing JSON receipt to merge new methods into (reuses BF16 PPL; fail-closed on provenance mismatch)")
     ap.add_argument("--save-imatrix", default=None, help="Optional .npz path to save calibrated train + held-out validation stats")
     ap.add_argument("--load-imatrix", default=None, help="Optional .npz path to load pre-calibrated train + held-out validation stats")
@@ -2233,8 +2294,8 @@ def main():
     for m in methods:
         if m not in METHOD_SPECS:
             raise SystemExit(f"Unknown method '{m}'. Valid: {list(METHOD_SPECS.keys())}")
-    if "bf16" not in methods:
-        methods = ["bf16"] + methods
+    # Always place bf16 at index 0 so it is guaranteed to be the reference method
+    methods = ["bf16"] + [m for m in methods if m != "bf16"]
 
     device = torch.device(args.device)
     lib_path = resolve_or_build_lib(args.lib)
@@ -2275,6 +2336,7 @@ def main():
         "ppl_max_chunks": int(args.ppl_max_chunks),
         "ppl_prefix": args.ppl_prefix,
         "w4a4_act_scale_mode": "causal_static_train_calibrated",
+        "exec_generated_python": bool(args.exec_generated_python),
     }
 
     t_load0 = time.time()
@@ -2397,8 +2459,17 @@ def main():
         if args.append_to and os.path.isfile(args.append_to):
             with open(args.append_to, "r", encoding="utf-8") as f:
                 existing_payload = json.load(f)
+            if existing_payload.get("model_label") != args.label or existing_payload.get("architecture") != archs:
+                raise SystemExit(
+                    f"--append-to model mismatch: existing=({existing_payload.get('model_label')!r}, {existing_payload.get('architecture')!r}) "
+                    f"vs current=({args.label!r}, {archs!r})"
+                )
             ex_prov = existing_payload.get("provenance", {})
-            for chk_k in ("schema_version", "ppl_prefix", "ppl_seq_len", "ppl_stride", "ppl_max_chunks", "max_new_tokens", "test_txt_sha256"):
+            for chk_k in (
+                "schema_version", "ppl_prefix", "ppl_seq_len", "ppl_stride", "ppl_max_chunks",
+                "max_new_tokens", "bench_script_sha256", "euq_graph_sha256", "libeuq_imix_sha256",
+                "train_txt_sha256", "validation_txt_sha256", "test_txt_sha256",
+            ):
                 if ex_prov.get(chk_k) != provenance.get(chk_k):
                     raise SystemExit(
                         f"--append-to provenance mismatch on '{chk_k}': existing={ex_prov.get(chk_k)!r} vs current={provenance.get(chk_k)!r}"
@@ -2431,7 +2502,8 @@ def main():
                 )
                 bf16_wt2_ref = new_wt2_ref
                 _, _, new_ref = eval_prose_and_kl(
-                    model, tokenizer, device, max_new_tokens=args.max_new_tokens, bf16_ref=None
+                    model, tokenizer, device, max_new_tokens=args.max_new_tokens, bf16_ref=None,
+                    exec_generated_python=args.exec_generated_python,
                 )
                 bf16_ref = new_ref
                 continue
@@ -2446,7 +2518,8 @@ def main():
                 prefix_ids=prefix_ids, bf16_wt2_ref=bf16_wt2_ref, n_probe_chunks=4,
             )
             prose_list, logit_res, new_ref = eval_prose_and_kl(
-                model, tokenizer, device, max_new_tokens=args.max_new_tokens, bf16_ref=bf16_ref
+                model, tokenizer, device, max_new_tokens=args.max_new_tokens, bf16_ref=bf16_ref,
+                exec_generated_python=args.exec_generated_python,
             )
             if bf16_ref is None:
                 bf16_ref = new_ref

@@ -69,6 +69,7 @@ typedef struct EuqNvfp4Opts {
   int          cd_iters;              // weighted Hadamard coordinate descent sweeps (default 3)
   float        u_ridge;               // < 0 => default 0.05f (ridge fraction of mean u_eff); 0 => off
   float        global_scale_override; // > 0 => caller-supplied shared fusion-group global_scale
+  uint64_t     orig_k;                // 0 => equals K; >0 && <K => original unpadded K for ridge/scales
 } EuqNvfp4Opts;
 
 typedef struct EuqNvfp4Matrix {

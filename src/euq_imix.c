@@ -835,28 +835,31 @@ int euq_nvfp4_quantize(const float* W_f32, uint64_t N, uint64_t K,
     return -1;
   }
 
-  if (euq_imix_channel_scales(act_rms, K, alpha, opts.s_min, opts.s_max, cscale) != 0) {
+  uint64_t k_eff = (opts.orig_k > 0ull && opts.orig_k <= K) ? opts.orig_k : K;
+  if (euq_imix_channel_scales(act_rms, k_eff, alpha, opts.s_min, opts.s_max, cscale) != 0) {
     free(qs); free(scales); free(cscale); free(u_vec); free(row_b); free(W_mat);
     return -1;
   }
+  for (uint64_t k = k_eff; k < K; k++) cscale[k] = 1.0f;
 
   const float* u_ptr = NULL;
   if (opts.mode == EUQ_NVFP4_EUQ_PLUS && act_rms) {
     float ridge = (opts.u_ridge >= 0.0f) ? opts.u_ridge : 0.05f;
     double u_mean = 0.0;
-    for (uint64_t k = 0ull; k < K; k++) {
+    for (uint64_t k = 0ull; k < k_eff; k++) {
       double uj = ((double)act_rms[k] * (double)act_rms[k]) / ((double)cscale[k] * (double)cscale[k]);
       u_vec[k] = (float)uj;
       u_mean += uj;
     }
-    u_mean /= (double)K;
+    u_mean /= (double)k_eff;
     float u_floor = (float)(u_mean * 1e-6);
     float u_add   = (float)(u_mean * (double)ridge);
-    for (uint64_t k = 0ull; k < K; k++) {
+    for (uint64_t k = 0ull; k < k_eff; k++) {
       float v = u_vec[k] + u_add;
       if (v < u_floor) v = u_floor;
       u_vec[k] = v;
     }
+    for (uint64_t k = k_eff; k < K; k++) u_vec[k] = u_floor;
     u_ptr = u_vec;
   }
 
@@ -2704,7 +2707,7 @@ int euq_llm_eukc_add_tensor(EuqLlmEukcWriter* w, const char* name, uint64_t N, u
   d.quality.cosine_sim    = cosine_sim;
   d.quality.rms_rel_err   = rms_rel_err;
   d.quality.effective_bpw = (effective_bpw > 0.0f) ? effective_bpw : (float)lay.effective_bpw;
-  d.quality.quality_flags = EUQ_QFLAG_MEASURED | EUQ_QFLAG_VERIFIED_GATE;
+  d.quality.quality_flags = EUQ_QFLAG_MEASURED;
 
   const void* planes[EUQ_MAX_PLANES] = {0};
   uint64_t    psizes[EUQ_MAX_PLANES] = {0};
@@ -2727,7 +2730,7 @@ int euq_llm_eukc_finalize(EuqLlmEukcWriter* w, const char* out_path,
   if (!w || !out_path) return -1;
   euq_cartridge_quality_t cq;
   memset(&cq, 0, sizeof cq);
-  cq.verdict_class      = EUQ_VERDICT_TOLERANCE_PASS;
+  cq.verdict_class      = EUQ_VERDICT_UNVERIFIED;
   cq.metric_mask        = EUQ_METRIC_WEIGHT_STATS;
   cq.mean_sqnr_db       = mean_sqnr_db;
   cq.min_sqnr_db        = min_sqnr_db;

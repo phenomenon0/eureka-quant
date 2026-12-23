@@ -572,10 +572,18 @@ static void test_eukc_v1_compat(const char* tmp_dir) {
                                               ffi_err, sizeof ffi_err) : -1;
       euq_llm_eukc_free(ew);
       euq_file_t ef;
-      int op_rc = euq_open(&ef, ffi_path, EUQ_OPEN_VERIFY_DATA_CRC | EUQ_OPEN_STRICT_QUALITY, ffi_err, sizeof ffi_err);
-      int ok_ffi = (pk == 0 && add_rc == 0 && fin_rc == 0 && op_rc == 0 && ef.hdr.n_tensors == 1u);
+      int op_rc = euq_open(&ef, ffi_path, EUQ_OPEN_VERIFY_DATA_CRC, ffi_err, sizeof ffi_err);
+      int ok_ffi = (pk == 0 && add_rc == 0 && fin_rc == 0 && op_rc == 0 &&
+                    ef.hdr.n_tensors == 1u && ef.hdr.quality.verdict_class == EUQ_VERDICT_UNVERIFIED);
       if (op_rc == 0) euq_close(&ef);
-      CHECK(ok_ffi, "FFI euq_llm_eukc_{begin,add_tensor,finalize,free} strict CRC32C round-trip PASS (%s)", ffi_err);
+      euq_file_t ef_strict;
+      char strict_err[256] = {0};
+      int strict_rc = euq_open(&ef_strict, ffi_path,
+                               EUQ_OPEN_VERIFY_DATA_CRC | EUQ_OPEN_STRICT_QUALITY,
+                               strict_err, sizeof strict_err);
+      if (strict_rc == 0) euq_close(&ef_strict);
+      CHECK(ok_ffi && strict_rc != 0,
+            "FFI euq_llm_eukc archive verifies CRC32C as UNVERIFIED and strict mode refuses (%s)", strict_err);
       free(pb4); free(W128);
     }
 
@@ -677,6 +685,47 @@ static void test_eukc_v1_compat(const char* tmp_dir) {
             "Zero Stock-vLLM exporter-vs-benchmark drift (hblk=0: %d/%llu diffs)",
             n_diff_st, (unsigned long long)(NA * KA));
       euq_nvfp4_free(&mst);
+
+      // (c3) Zero padded H16 (48x17 -> K_pad=32) exporter-vs-benchmark drift via orig_k
+      {
+        const uint64_t NP = 48ull, KP = 17ull, KPP = 32ull;
+        float* Wp = (float*)xcalloc((size_t)(NP * KPP), sizeof(float));
+        float* Wp_orig = (float*)xmalloc((size_t)(NP * KP) * sizeof(float));
+        float* rp = (float*)xcalloc((size_t)KPP, sizeof(float));
+        for (uint64_t r = 0ull; r < NP; r++) {
+          for (uint64_t k = 0ull; k < KP; k++) {
+            float v = rng_norm(&arng) * 0.05f;
+            Wp[r * KPP + k] = v;
+            Wp_orig[r * KP + k] = v;
+          }
+        }
+        for (uint64_t k = 0ull; k < KP; k++) rp[k] = (k == 2ull || k == 11ull) ? 35.0f : 1.0f;
+        EuqNvfp4Opts opad;
+        euq_nvfp4_opts_default(EUQ_NVFP4_EUQ_PLUS, &opad);
+        opad.hadamard_blk = 16u; opad.s_min = 0.25f; opad.s_max = 16.0f;
+        opad.cd_iters = 2; opad.u_ridge = 0.05f; opad.orig_k = KP;
+        EuqNvfp4Matrix mpad;
+        float* dq_pe = (float*)xmalloc((size_t)(NP * KPP) * sizeof(float));
+        float* dq_pb = (float*)xmalloc((size_t)(NP * KP) * sizeof(float));
+        int rp1 = euq_nvfp4_quantize(Wp, NP, KPP, rp, &opad, &mpad);
+        int rp2 = (rp1 == 0) ? euq_nvfp4_dequant(&mpad, dq_pe) : -1;
+        EuqBatchOpts obp;
+        euq_batch_opts_default(EUQ_BATCH_EUQ_NVFP4_PLUS, &obp);
+        obp.hadamard_blk = 16u; obp.cd_iters = 2; obp.u_ridge = 0.05f;
+        EuqBatchResult rbp;
+        int rp3 = euq_imix_batch_quant_dequant(Wp_orig, NP, KP, rp, &obp, dq_pb, NULL, &rbp);
+        int n_diff_p = 0;
+        for (uint64_t r = 0ull; r < NP; r++) {
+          for (uint64_t k = 0ull; k < KP; k++) {
+            if (dq_pe[r * KPP + k] != dq_pb[r * KP + k]) n_diff_p++;
+          }
+        }
+        CHECK(rp1 == 0 && rp2 == 0 && rp3 == 0 && n_diff_p == 0,
+              "Zero padded H16 (48x17) exporter-vs-benchmark drift via orig_k (%d/%llu diffs)",
+              n_diff_p, (unsigned long long)(NP * KP));
+        euq_nvfp4_free(&mpad);
+        free(Wp); free(Wp_orig); free(rp); free(dq_pe); free(dq_pb);
+      }
 
       // (d) Shared fusion-group global_scale_override exact parity
       float shared_gs = amax_a / (3.5f * 448.0f) * 1.25f;

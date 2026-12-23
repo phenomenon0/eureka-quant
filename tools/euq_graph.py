@@ -6,14 +6,29 @@ and isolated code-execution test utilities for `bench_bf16_models.py` and
 
 from dataclasses import dataclass
 import hashlib
+import json
 import re
+import secrets
 import subprocess
 import sys
+import tempfile
 import textwrap
 
 import numpy as np
 import torch
 import torch.nn as nn
+
+
+_MOE_EXPERT_LINEAR_RE = re.compile(
+    r"(?:\.experts\.\d+\.(?:gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)|"
+    r"\.block_sparse_moe\.experts\.\d+\.[A-Za-z0-9_]+)$"
+)
+
+
+def is_moe_expert_linear_name(name: str) -> bool:
+    """Returns True if an unfused `nn.Linear` module belongs to a routed MoE expert
+    (e.g. OLMoE/Mixtral/Qwen-MoE under Transformers 4.x `ModuleList` layouts)."""
+    return bool(_MOE_EXPERT_LINEAR_RE.search(name))
 
 
 @dataclass
@@ -306,15 +321,32 @@ def extract_python_code(text: str, func_name: str = "merge_intervals") -> str | 
 
 
 def run_merge_intervals_unit_tests(code_str: str | None) -> tuple[bool, str]:
-    """Executes generated `merge_intervals` code in an isolated Python subprocess
-    against 6 functional test cases (empty, single, overlap, touching, nested/unsorted,
-    disjoint/unsorted)."""
+    """Executes generated `merge_intervals` code in a hardened, credential-scrubbed
+    Python subprocess inside a disposable working directory with resource limits and
+    a per-run cryptographic nonce JSON proof verifying all 6/6 test cases ran and passed.
+
+    NOTE: This is interpreter- and rlimit-hardened, NOT a full OS/container sandbox.
+    Callers MUST keep generated-code execution opt-in and run inside a container/VM
+    when evaluating untrusted checkpoints.
+    """
     if not code_str or "def merge_intervals" not in code_str:
         return False, "no_def"
+    nonce = secrets.token_hex(16)
+    payload = json.dumps({"code": code_str, "nonce": nonce})
     harness = textwrap.dedent(
         """
-        import sys
-        code = sys.stdin.read()
+        import json, sys
+        try:
+            import resource
+            resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, 1 << 20))
+            if sys.platform.startswith("linux"):
+                resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))
+        except Exception:
+            pass
+        req = json.loads(sys.stdin.read())
+        code = req["code"]
+        nonce = req["nonce"]
         ns = {}
         exec(compile(code, "<gen>", "exec"), ns)
         fn = ns.get("merge_intervals")
@@ -329,27 +361,52 @@ def run_merge_intervals_unit_tests(code_str: str | None) -> tuple[bool, str]:
         ]
         passed = 0
         for idx, (inp, exp) in enumerate(cases):
-            # Pass fresh copy so in-place mutation cannot affect assertions
             got = fn([list(x) for x in inp])
             got_norm = [list(x) for x in got]
             if got_norm != exp:
-                print(f"FAIL case {idx}: inp={inp} got={got_norm} exp={exp}")
+                print(json.dumps({"nonce": nonce, "ok": False, "passed": passed, "total": len(cases),
+                                  "err": f"case {idx}: got={got_norm} exp={exp}"}))
                 sys.exit(2)
             passed += 1
-        print(f"PASS {passed}/{len(cases)}")
+        print(json.dumps({"nonce": nonce, "ok": True, "passed": passed, "total": len(cases)}))
         """
     )
     try:
-        proc = subprocess.run(
-            [sys.executable, "-I", "-c", harness],
-            input=code_str,
-            text=True,
-            capture_output=True,
-            timeout=3,
-        )
-        out = (proc.stdout or proc.stderr).strip().splitlines()
-        msg = out[-1] if out else f"rc={proc.returncode}"
-        return proc.returncode == 0, msg
+        with tempfile.TemporaryDirectory(prefix="euq_code_eval_") as tmp_dir:
+            scrubbed_env = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": tmp_dir,
+                "TMPDIR": tmp_dir,
+                "PYTHONNOUSERSITE": "1",
+            }
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", harness],
+                input=payload,
+                text=True,
+                capture_output=True,
+                timeout=3,
+                cwd=tmp_dir,
+                env=scrubbed_env,
+            )
+        if proc.returncode != 0:
+            lines = (proc.stdout or proc.stderr).strip().splitlines()
+            return False, (lines[-1] if lines else f"rc={proc.returncode}")
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        if not lines:
+            return False, "missing_nonce_proof"
+        try:
+            res = json.loads(lines[-1])
+        except json.JSONDecodeError:
+            return False, "invalid_nonce_json"
+        if (
+            isinstance(res, dict)
+            and res.get("nonce") == nonce
+            and res.get("ok") is True
+            and res.get("passed") == 6
+            and res.get("total") == 6
+        ):
+            return True, "PASS 6/6"
+        return False, f"nonce_proof_mismatch:{res}"
     except subprocess.TimeoutExpired:
         return False, "timeout"
     except Exception as exc:
