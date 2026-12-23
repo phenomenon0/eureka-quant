@@ -202,6 +202,31 @@ def find_fusion_groups(model: nn.Module, linear_names: set[str]) -> list[FusionG
                         norm_mode=norm_mode,
                     ))
 
+        # 3. Unfused MoE expert Gate+Up (or w1+w3) fusion groups (e.g. OLMoE/Mixtral/Qwen-MoE
+        #    when loaded as individual nn.Linear modules): share ONE weight_global_scale per expert
+        #    so vLLM's w13 fusion check passes with 0 warnings (norm_mod=None: never fold shared norm).
+        for exp_attr in ("mlp", "block_sparse_moe"):
+            blk = getattr(layer, exp_attr, None)
+            exps = getattr(blk, "experts", None) if blk is not None else None
+            if exps is None or not isinstance(exps, (nn.ModuleList, nn.Sequential)):
+                continue
+            for e_idx, exp_mod in enumerate(exps):
+                for p1, p2 in (("gate_proj", "up_proj"), ("w1", "w3")):
+                    n1 = f"{path}.{exp_attr}.experts.{e_idx}.{p1}"
+                    n2 = f"{path}.{exp_attr}.experts.{e_idx}.{p2}"
+                    if n1 in linear_names and n2 in linear_names:
+                        m1 = getattr(exp_mod, p1, None)
+                        m2 = getattr(exp_mod, p2, None)
+                        if isinstance(m1, nn.Linear) and isinstance(m2, nn.Linear) and m1.in_features == m2.in_features:
+                            groups.append(FusionGroup(
+                                name=f"{path}.{exp_attr}.experts.{e_idx}.gate_up",
+                                kind="mlp_gu",
+                                member_names=[n1, n2],
+                                norm_name=None,
+                                norm_mod=None,
+                                norm_mode=None,
+                            ))
+
     return groups
 
 

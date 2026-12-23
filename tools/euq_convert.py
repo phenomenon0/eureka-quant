@@ -39,6 +39,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import gc
+import glob
 import hashlib
 import json
 import math
@@ -572,6 +573,35 @@ def is_quant_fused_experts(name: str, mod: nn.Module) -> bool:
     )
 
 
+def resolve_model_dir_for_loading(model_arg: str) -> tuple[str, str | None]:
+    """If a local directory has sharded model-00001-of-*.safetensors without an index JSON,
+    create a zero-copy symlink dir in /tmp with a synthesized model.safetensors.index.json."""
+    if not os.path.isdir(model_arg):
+        return model_arg, None
+    if os.path.isfile(os.path.join(model_arg, "model.safetensors")) or \
+       os.path.isfile(os.path.join(model_arg, "model.safetensors.index.json")) or \
+       os.path.isfile(os.path.join(model_arg, "pytorch_model.bin")):
+        return model_arg, None
+    shards = sorted(glob.glob(os.path.join(model_arg, "model-*-of-*.safetensors")))
+    if not shards:
+        return model_arg, None
+    from safetensors import safe_open
+    tmp_dir = tempfile.mkdtemp(prefix="euq_convert_idx_")
+    for entry in os.listdir(model_arg):
+        os.symlink(os.path.join(model_arg, entry), os.path.join(tmp_dir, entry))
+    weight_map = {}
+    total_size = 0
+    for sp in shards:
+        bn = os.path.basename(sp)
+        total_size += os.path.getsize(sp)
+        with safe_open(sp, framework="pt", device="cpu") as sf:
+            for k in sf.keys():
+                weight_map[k] = bn
+    with open(os.path.join(tmp_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+        json.dump({"metadata": {"total_size": total_size}, "weight_map": weight_map}, f, indent=2)
+    return tmp_dir, tmp_dir
+
+
 def resolve_or_build_lib(lib_arg: str | None) -> str:
     if lib_arg and os.path.isfile(lib_arg):
         return lib_arg
@@ -1055,15 +1085,18 @@ def main():
     )
     t0 = time.time()
 
-    local_only = os.path.exists(args.model)
-    cfg = AutoConfig.from_pretrained(args.model, local_files_only=local_only)
-    tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=local_only)
+    load_path, tmp_idx_dir = resolve_model_dir_for_loading(args.model)
+    local_only = os.path.exists(load_path)
+    cfg = AutoConfig.from_pretrained(load_path, local_files_only=local_only)
+    tokenizer = AutoTokenizer.from_pretrained(load_path, local_files_only=local_only)
     archs = " ".join(getattr(cfg, "architectures", []) or [])
     is_vlm = ("ConditionalGeneration" in archs) and (AutoModelForImageTextToText is not None)
     model_cls = AutoModelForImageTextToText if is_vlm else AutoModelForCausalLM
     model = model_cls.from_pretrained(
-        args.model, dtype=torch.bfloat16, low_cpu_mem_usage=True, local_files_only=local_only
+        load_path, dtype=torch.bfloat16, low_cpu_mem_usage=True, local_files_only=local_only
     )
+    if tmp_idx_dir:
+        shutil.rmtree(tmp_idx_dir, ignore_errors=True)
     model.eval()
 
     linears = [(n, m) for n, m in model.named_modules() if isinstance(m, nn.Linear) and is_quant_linear(n)]
@@ -1296,6 +1329,14 @@ def main():
             del w_f32, res
 
         # Step 4: Quantize fused 3D MoE experts in parallel (inline O(1)-RAM verify per expert!)
+        # For stock vLLM/compressed-tensors architectures that expect unfused per-expert keys
+        # (e.g. OLMoE/Mixtral/Qwen-MoE/DeepSeek), unfuse gate_up_proj[e] into
+        # `{name}.{e}.{gate_proj,up_proj}.weight_*` sharing ONE identical weight_global_scale per expert
+        # (zero vLLM w1/w3 global-scale mismatch warnings!) and `{name}.{e}.down_proj.weight_*`.
+        model_type = str(getattr(cfg, "model_type", "") or "").lower()
+        unfuse_vllm_moe = is_stock and model_type in (
+            "olmoe", "mixtral", "qwen2_moe", "qwen3_moe", "deepseek_v2", "deepseek_v3",
+        )
         for name, mod in fused_experts:
             n_exp = int(mod.num_experts)
             alpha_ovr = 0.0 if is_stock else -1.0
@@ -1313,6 +1354,8 @@ def main():
                     )
                     e_err = 0.0
                     e_sha = ""
+                    e_sha_gate = ""
+                    e_sha_up = ""
                     if args.verify and r["dq_ref"] is not None:
                         tp = torch.from_numpy(r["qs"]).to(torch.uint8)
                         ts = torch.from_numpy(r["scales_u8"]).view(torch.float8_e4m3fn)
@@ -1322,48 +1365,103 @@ def main():
                         e_err = float(np.max(np.abs(rec - r["dq_ref"])))
                         if e_err > 1e-4:
                             raise RuntimeError(f"NVFP4 MoE round-trip mismatch on {name}.{proj_attr}[{e_idx}]: {e_err:.3e}")
-                        e_sha = hashlib.sha256(rec.tobytes()).hexdigest()
+                        if unfuse_vllm_moe and proj_attr == "gate_up_proj":
+                            half_n = rec.shape[0] // 2
+                            e_sha_gate = hashlib.sha256(np.ascontiguousarray(rec[:half_n]).tobytes()).hexdigest()
+                            e_sha_up = hashlib.sha256(np.ascontiguousarray(rec[half_n:]).tobytes()).hexdigest()
+                        else:
+                            e_sha = hashlib.sha256(rec.tobytes()).hexdigest()
                         r["dq_ref"] = None
                     r["verify_err"] = e_err
                     r["recon_sha256"] = e_sha
+                    r["recon_sha256_gate"] = e_sha_gate
+                    r["recon_sha256_up"] = e_sha_up
                     return r
 
                 with ThreadPoolExecutor(max_workers=min(n_workers, n_exp)) as pool:
                     exp_results = list(pool.map(_pack_exp_nv, range(n_exp)))
 
-                qs_list, sc_list, gs_list, cs_list, in_gs_list, sha_list = [], [], [], [], [], []
-                for e, res in enumerate(exp_results):
-                    qs_list.append(res["qs"])
-                    sc_list.append(res["scales_u8"])
-                    gs_list.append(res["weight_global_scale"][0])
-                    if hblk > 0:
-                        cs_list.append(res["chan_scale"])
-                    if args.w4a4:
-                        cm = camax_map.get(f"{name}.{proj_attr}.{e}")
-                        am = float(np.max(cm)) if cm is not None else 0.0
-                        gs_in_mul = (am / (6.0 * 448.0)) if am > 1e-30 else 1.0
-                        in_gs_list.append(1.0 / gs_in_mul)
-                    if args.verify:
-                        inline_verify_max_err = max(inline_verify_max_err, res["verify_err"])
-                        sha_list.append(res["recon_sha256"])
-                    tot_bits += w3[e].size * res["effective_bpw"]
-                    u_sig_tot += res["u_sig"]
-                    u_err_tot += res["u_err"]
-                    w_sig_tot += res["w_sig"]
-                    w_err_tot += res["w_err"]
-                    n_mats += 1
+                if unfuse_vllm_moe:
+                    for e, res in enumerate(exp_results):
+                        t_pk = torch.from_numpy(res["qs"]).to(torch.uint8)
+                        t_sc = torch.from_numpy(res["scales_u8"]).view(torch.float8_e4m3fn)
+                        t_gs = torch.from_numpy(res["weight_global_scale"]).to(torch.float32)
+                        t_in_gs = None
+                        if args.w4a4:
+                            cm = camax_map.get(f"{name}.{proj_attr}.{e}")
+                            am = float(np.max(cm)) if cm is not None else 0.0
+                            gs_in_mul = (am / (6.0 * 448.0)) if am > 1e-30 else 1.0
+                            t_in_gs = torch.tensor([1.0 / gs_in_mul], dtype=torch.float32)
+                        if proj_attr == "gate_up_proj":
+                            half_n = t_pk.shape[0] // 2
+                            g_name = f"{name}.{e}.gate_proj"
+                            u_name = f"{name}.{e}.up_proj"
+                            _record_export(f"{g_name}.weight_packed", t_pk[:half_n].contiguous())
+                            _record_export(f"{g_name}.weight_scale", t_sc[:half_n].contiguous())
+                            _record_export(f"{g_name}.weight_global_scale", t_gs.clone())
+                            _record_export(f"{u_name}.weight_packed", t_pk[half_n:].contiguous())
+                            _record_export(f"{u_name}.weight_scale", t_sc[half_n:].contiguous())
+                            _record_export(f"{u_name}.weight_global_scale", t_gs.clone())
+                            if t_in_gs is not None:
+                                _record_export(f"{g_name}.input_global_scale", t_in_gs.clone())
+                                _record_export(f"{u_name}.input_global_scale", t_in_gs.clone())
+                            shared_gs_groups.append([g_name, u_name])
+                            if args.verify:
+                                inline_verify_max_err = max(inline_verify_max_err, res["verify_err"])
+                                expected_lin_recon[g_name] = (res["k"], res["recon_sha256_gate"])
+                                expected_lin_recon[u_name] = (res["k"], res["recon_sha256_up"])
+                            n_mats += 2
+                        else:
+                            d_name = f"{name}.{e}.down_proj"
+                            _record_export(f"{d_name}.weight_packed", t_pk.contiguous())
+                            _record_export(f"{d_name}.weight_scale", t_sc.contiguous())
+                            _record_export(f"{d_name}.weight_global_scale", t_gs.clone())
+                            if t_in_gs is not None:
+                                _record_export(f"{d_name}.input_global_scale", t_in_gs.clone())
+                            if args.verify:
+                                inline_verify_max_err = max(inline_verify_max_err, res["verify_err"])
+                                expected_lin_recon[d_name] = (res["k"], res["recon_sha256"])
+                            n_mats += 1
+                        tot_bits += w3[e].size * res["effective_bpw"]
+                        u_sig_tot += res["u_sig"]
+                        u_err_tot += res["u_err"]
+                        w_sig_tot += res["w_sig"]
+                        w_err_tot += res["w_err"]
+                    del w3, exp_results
+                else:
+                    qs_list, sc_list, gs_list, cs_list, in_gs_list, sha_list = [], [], [], [], [], []
+                    for e, res in enumerate(exp_results):
+                        qs_list.append(res["qs"])
+                        sc_list.append(res["scales_u8"])
+                        gs_list.append(res["weight_global_scale"][0])
+                        if hblk > 0:
+                            cs_list.append(res["chan_scale"])
+                        if args.w4a4:
+                            cm = camax_map.get(f"{name}.{proj_attr}.{e}")
+                            am = float(np.max(cm)) if cm is not None else 0.0
+                            gs_in_mul = (am / (6.0 * 448.0)) if am > 1e-30 else 1.0
+                            in_gs_list.append(1.0 / gs_in_mul)
+                        if args.verify:
+                            inline_verify_max_err = max(inline_verify_max_err, res["verify_err"])
+                            sha_list.append(res["recon_sha256"])
+                        tot_bits += w3[e].size * res["effective_bpw"]
+                        u_sig_tot += res["u_sig"]
+                        u_err_tot += res["u_err"]
+                        w_sig_tot += res["w_sig"]
+                        w_err_tot += res["w_err"]
+                        n_mats += 1
 
-                base_k = f"{name}.{proj_attr}"
-                _record_export(f"{base_k}_packed", torch.from_numpy(np.stack(qs_list, axis=0)).to(torch.uint8))
-                _record_export(f"{base_k}_scale", torch.from_numpy(np.stack(sc_list, axis=0)).view(torch.float8_e4m3fn))
-                _record_export(f"{base_k}_global_scale", torch.tensor(gs_list, dtype=torch.float32))
-                if args.w4a4:
-                    _record_export(f"{base_k}_input_global_scale", torch.tensor(in_gs_list, dtype=torch.float32))
-                if hblk > 0:
-                    _record_export(f"{base_k}_euq_chan_scale", torch.from_numpy(np.stack(cs_list, axis=0)).to(torch.float32))
-                if args.verify:
-                    expected_exp_recon[base_k] = (n_exp, int(w3.shape[-1]), sha_list)
-                del w3, exp_results, qs_list, sc_list, gs_list, cs_list, in_gs_list
+                    base_k = f"{name}.{proj_attr}"
+                    _record_export(f"{base_k}_packed", torch.from_numpy(np.stack(qs_list, axis=0)).to(torch.uint8))
+                    _record_export(f"{base_k}_scale", torch.from_numpy(np.stack(sc_list, axis=0)).view(torch.float8_e4m3fn))
+                    _record_export(f"{base_k}_global_scale", torch.tensor(gs_list, dtype=torch.float32))
+                    if args.w4a4:
+                        _record_export(f"{base_k}_input_global_scale", torch.tensor(in_gs_list, dtype=torch.float32))
+                    if hblk > 0:
+                        _record_export(f"{base_k}_euq_chan_scale", torch.from_numpy(np.stack(cs_list, axis=0)).to(torch.float32))
+                    if args.verify:
+                        expected_exp_recon[base_k] = (n_exp, int(w3.shape[-1]), sha_list)
+                    del w3, exp_results, qs_list, sc_list, gs_list, cs_list, in_gs_list
 
         # Release BF16 model skeleton BEFORE writing shards & disk verification (cuts peak RAM!)
         del model, lin_by_name, linears, fused_experts
@@ -1376,7 +1474,15 @@ def main():
 
         # Pure canonical compressed-tensors quantization_config (ZERO non-standard keys!)
         cfg_dict = cfg.to_dict()
-        ignore_list = ["lm_head", "re:.*embed.*", "re:.*router.*", "re:.*vision.*", "re:.*audio.*"]
+        ignore_list = [
+            "lm_head",
+            "re:.*embed.*",
+            "re:.*router.*",
+            "re:.*\\.mlp\\.gate$",
+            "re:.*\\.block_sparse_moe\\.gate$",
+            "re:.*vision.*",
+            "re:.*audio.*",
+        ]
         input_act_cfg = (
             {
                 "num_bits": 4,
