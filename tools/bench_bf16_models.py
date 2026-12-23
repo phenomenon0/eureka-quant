@@ -163,6 +163,19 @@ class EuqLib:
         ]
         lib.euq_imix_batch_quant_dequant.restype = ctypes.c_int
 
+        lib.euq_imix_batch_quant_dequant_3d.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(EuqBatchOpts),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(EuqBatchResult),
+        ]
+        lib.euq_imix_batch_quant_dequant_3d.restype = ctypes.c_int
+
         lib.euq_nvfp4_opts_default.argtypes = [ctypes.c_int, ctypes.POINTER(EuqNvfp4Opts)]
         lib.euq_nvfp4_opts_default.restype = None
 
@@ -267,6 +280,62 @@ class EuqLib:
             raise RuntimeError(f"euq_imix_batch_quant_dequant failed (codec={codec}, shape=({n},{k}))")
         return w_out, s_out, res
 
+    def batch_quant_dequant_3d(
+        self,
+        w_f32: np.ndarray,
+        act_rms: np.ndarray | None,
+        codec: int,
+        *,
+        hadamard_blk: int = 0,
+        w4a4_mode: int = 0,
+        return_rotated: int = 0,
+        cd_iters: int = -1,
+        u_ridge: float = 0.05,
+        n_threads: int = 0,
+    ):
+        assert w_f32.ndim == 3 and w_f32.dtype == np.float32
+        w_c = np.ascontiguousarray(w_f32, dtype=np.float32)
+        e_cnt, n, k = w_c.shape
+
+        opts = EuqBatchOpts()
+        self.lib.euq_batch_opts_default(codec, ctypes.byref(opts))
+        if hadamard_blk > 0:
+            opts.hadamard_blk = hadamard_blk
+        opts.w4a4_mode = int(w4a4_mode)
+        opts.return_rotated = int(return_rotated)
+        if cd_iters >= 0:
+            opts.cd_iters = int(cd_iters)
+        opts.u_ridge = float(u_ridge)
+        opts.n_threads = int(n_threads)
+
+        k_pad = int(self.lib.euq_batch_padded_k(codec, opts.hadamard_blk, k))
+        out_cols = k_pad if return_rotated else k
+        w_out = np.empty((e_cnt, n, out_cols), dtype=np.float32)
+        s_out = np.empty((e_cnt, out_cols), dtype=np.float32)
+        res_arr = (EuqBatchResult * e_cnt)()
+
+        rms_ptr = None
+        rms_c = None
+        if act_rms is not None:
+            rms_c = np.ascontiguousarray(act_rms, dtype=np.float32)
+            assert rms_c.shape == (e_cnt, k)
+            rms_ptr = rms_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
+        rc = self.lib.euq_imix_batch_quant_dequant_3d(
+            w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.c_uint64(e_cnt),
+            ctypes.c_uint64(n),
+            ctypes.c_uint64(k),
+            rms_ptr,
+            ctypes.byref(opts),
+            w_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            s_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            res_arr,
+        )
+        if rc != 0:
+            raise RuntimeError(f"euq_imix_batch_quant_dequant_3d failed (codec={codec}, shape=({e_cnt},{n},{k}))")
+        return w_out, s_out, res_arr
+
 
 # ============================================================================
 # Method Specifications
@@ -325,6 +394,15 @@ METHOD_SPECS = {
         "display": "EUQ-iMix-Q3H (W4A16)",
         "codec": EUQ_BATCH_EUQ_IMIX_Q3H,
         "bpw": 3.25,
+        "w4a4": False,
+        "hblk": 64,
+        "use_calib": True,
+    },
+    "euq_12g_mix": {
+        "display": "EUQ-12G-Mix (EUQ-4 Attn + EUQ-3 MoE)",
+        "codec": EUQ_BATCH_EUQ_IMIX_LM4,
+        "moe_codec": EUQ_BATCH_EUQ_IMIX_Q3H,
+        "bpw": 3.32,
         "w4a4": False,
         "hblk": 64,
         "use_calib": True,
@@ -611,8 +689,15 @@ def run_w4a4_self_test(euq: EuqLib, device: torch.device) -> dict:
 
 EXCLUDE_PATH_SUBSTRS = (
     "vision", "visual", "audio", "image", "multimodal", "merger",
-    "embed", "lm_head", "norm", "per_layer",
+    "embed", "lm_head", "norm", "per_layer", "router",
 )
+
+
+def empty_device_cache(device: torch.device):
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif device.type == "mps" and hasattr(torch, "mps"):
+        torch.mps.empty_cache()
 
 
 def is_quant_linear_name(name: str) -> bool:
@@ -717,6 +802,7 @@ def collect_imatrix(
     device: torch.device,
     n_seqs: int = 64,
     seq_len: int = 512,
+    prefix_ids: list[int] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict]:
     """Collects per-channel activation RMS sqrt(E[x_j^2]) on WikiText-2 train."""
     with open(train_txt_path, "r", encoding="utf-8") as f:
@@ -732,7 +818,9 @@ def collect_imatrix(
     if n_avail < 8:
         raise RuntimeError(f"Insufficient calibration tokens in {train_txt_path}: got {len(ids)}")
 
-    # Accumulators on GPU in float64 to avoid precision loss
+    # Accumulate per-sequence in device float32 (zero mid-forward MPS/CUDA syncs!)
+    # and flush once per sequence into CPU float64 for exact full-precision RMS.
+    lin_ss_dev: dict[str, torch.Tensor] = {}
     lin_ss: dict[str, torch.Tensor] = {}
     lin_cnt: dict[str, int] = {}
     hooks = []
@@ -743,19 +831,20 @@ def collect_imatrix(
             if not isinstance(x, torch.Tensor) or x.numel() == 0:
                 return
             x2 = x.detach().reshape(-1, x.shape[-1]).to(torch.float32)
-            ss = x2.square().sum(dim=0, dtype=torch.float64)
-            if name not in lin_ss:
-                lin_ss[name] = ss
-                lin_cnt[name] = int(x2.shape[0])
+            ss = x2.square().sum(dim=0)
+            if name not in lin_ss_dev:
+                lin_ss_dev[name] = ss
             else:
-                lin_ss[name] += ss
-                lin_cnt[name] += int(x2.shape[0])
+                lin_ss_dev[name] += ss
+            lin_cnt[name] = lin_cnt.get(name, 0) + int(x2.shape[0])
         return hook
 
     for name, mod in linears:
         hooks.append(mod.register_forward_pre_hook(make_lin_hook(name)))
 
-    # Fused MoE experts (e.g., OLMoE): capture per-expert input & post-act RMS!
+    # Fused MoE experts (e.g., OLMoE, Gemma-4): capture per-expert input & post-act RMS!
+    exp_gu_ss_dev: dict[str, torch.Tensor] = {}
+    exp_dn_ss_dev: dict[str, torch.Tensor] = {}
     exp_gu_ss: dict[str, torch.Tensor] = {}
     exp_gu_cnt: dict[str, torch.Tensor] = {}
     exp_dn_ss: dict[str, torch.Tensor] = {}
@@ -765,46 +854,65 @@ def collect_imatrix(
         n_exp = int(mod.num_experts)
         k_gu = int(mod.gate_up_proj.shape[-1])
         k_dn = int(mod.down_proj.shape[-1])
-        exp_gu_ss[name] = torch.zeros((n_exp, k_gu), device=device, dtype=torch.float64)
-        exp_gu_cnt[name] = torch.zeros(n_exp, device=device, dtype=torch.int64)
-        exp_dn_ss[name] = torch.zeros((n_exp, k_dn), device=device, dtype=torch.float64)
-        exp_dn_cnt[name] = torch.zeros(n_exp, device=device, dtype=torch.int64)
+        exp_gu_ss_dev[name] = torch.zeros((n_exp, k_gu), device=device, dtype=torch.float32)
+        exp_dn_ss_dev[name] = torch.zeros((n_exp, k_dn), device=device, dtype=torch.float32)
+        exp_gu_ss[name] = torch.zeros((n_exp, k_gu), dtype=torch.float64)
+        exp_gu_cnt[name] = torch.zeros(n_exp, dtype=torch.int64)
+        exp_dn_ss[name] = torch.zeros((n_exp, k_dn), dtype=torch.float64)
+        exp_dn_cnt[name] = torch.zeros(n_exp, dtype=torch.int64)
 
         def hook(m_self, inputs):
             hidden_states, top_k_index, _top_k_weights = inputs[0], inputs[1], inputs[2]
             with torch.no_grad():
-                expert_mask = F.one_hot(top_k_index, num_classes=n_exp).permute(2, 1, 0)
-                hits = (expert_mask.sum(dim=(-1, -2)) > 0).nonzero(as_tuple=False).flatten()
-                for e_t in hits:
-                    e = int(e_t.item())
-                    if e >= n_exp:
-                        continue
+                expert_mask = F.one_hot(top_k_index, num_classes=n_exp + 1).permute(2, 1, 0)
+                counts_dev = expert_mask[:n_exp].sum(dim=(-1, -2))
+                counts_cpu = counts_dev.cpu().to(torch.int64)
+                exp_gu_cnt[name] += counts_cpu
+                exp_dn_cnt[name] += counts_cpu
+                hits = (counts_cpu > 0).nonzero(as_tuple=False).flatten().tolist()
+                gu_acc = exp_gu_ss_dev[name]
+                dn_acc = exp_dn_ss_dev[name]
+                for e in hits:
                     _, tok_idx = torch.where(expert_mask[e])
-                    if tok_idx.numel() == 0:
-                        continue
                     xs = hidden_states[tok_idx]
-                    xs_f32 = xs.to(torch.float32)
-                    exp_gu_ss[name][e] += xs_f32.square().sum(dim=0, dtype=torch.float64)
-                    exp_gu_cnt[name][e] += int(tok_idx.numel())
+                    gu_acc[e] += xs.to(torch.float32).square().sum(dim=0)
                     g, u = F.linear(xs, m_self.gate_up_proj[e]).chunk(2, dim=-1)
                     act = (m_self.act_fn(g) * u).to(torch.float32)
-                    exp_dn_ss[name][e] += act.square().sum(dim=0, dtype=torch.float64)
-                    exp_dn_cnt[name][e] += int(tok_idx.numel())
+                    dn_acc[e] += act.square().sum(dim=0)
         return hook
 
     for name, mod in fused_experts:
         hooks.append(mod.register_forward_pre_hook(make_exp_hook(name, mod)))
 
     t0 = time.time()
+    pref = list(prefix_ids) if prefix_ids else []
     model.eval()
     with torch.inference_mode():
         for i in range(n_avail):
-            chunk = ids[i * seq_len : (i + 1) * seq_len]
+            chunk = pref + ids[i * seq_len : (i + 1) * seq_len]
             inp = torch.tensor([chunk], dtype=torch.long, device=device)
             model(input_ids=inp, use_cache=False)
+            # Flush per-sequence device float32 accumulators into CPU float64
+            for name, t_dev in lin_ss_dev.items():
+                t_cpu = t_dev.cpu().to(torch.float64)
+                if name not in lin_ss:
+                    lin_ss[name] = t_cpu
+                else:
+                    lin_ss[name] += t_cpu
+                t_dev.zero_()
+            for name in exp_gu_ss_dev:
+                exp_gu_ss[name] += exp_gu_ss_dev[name].cpu().to(torch.float64)
+                exp_gu_ss_dev[name].zero_()
+                exp_dn_ss[name] += exp_dn_ss_dev[name].cpu().to(torch.float64)
+                exp_dn_ss_dev[name].zero_()
+            if (i + 1) == n_avail or ((i + 1) % 16 == 0):
+                print(f"    [calib] {i + 1}/{n_avail} seqs ({time.time() - t0:.1f}s)", flush=True)
 
     for h in hooks:
         h.remove()
+    lin_ss_dev.clear()
+    exp_gu_ss_dev.clear()
+    exp_dn_ss_dev.clear()
 
     rms_map: dict[str, np.ndarray] = {}
     cvs = []
@@ -905,8 +1013,15 @@ class ModelQuantController:
                 for name, mod in self.fused_experts:
                     w_gu = self.store.load_bf16_tensor(f"{name}.gate_up_proj", self.device)
                     w_dn = self.store.load_bf16_tensor(f"{name}.down_proj", self.device)
-                    mod.gate_up_proj = nn.Parameter(w_gu, requires_grad=False)
-                    mod.down_proj = nn.Parameter(w_dn, requires_grad=False)
+                    if mod.gate_up_proj.shape == w_gu.shape:
+                        mod.gate_up_proj.data.copy_(w_gu)
+                    else:
+                        mod.gate_up_proj = nn.Parameter(w_gu, requires_grad=False)
+                    if mod.down_proj.shape == w_dn.shape:
+                        mod.down_proj.data.copy_(w_dn)
+                    else:
+                        mod.down_proj = nn.Parameter(w_dn, requires_grad=False)
+                    del w_gu, w_dn
             return {
                 "quant_elapsed_s": round(time.time() - t0, 2),
                 "n_quant_matrices": len(self.linears) + sum(int(m.num_experts) * 2 for _, m in self.fused_experts),
@@ -917,6 +1032,7 @@ class ModelQuantController:
             }
 
         codec = spec["codec"]
+        moe_codec = spec.get("moe_codec", codec)
         is_w4a4 = spec["w4a4"]
         hblk = spec["hblk"]
         use_calib = spec["use_calib"]
@@ -973,63 +1089,70 @@ class ModelQuantController:
             alpha_sum += float(res.chosen_alpha)
             n_mats += 1
 
-        # 2. Quantize fused 3D MoE experts (e.g. OLMoE gate_up_proj + down_proj)
+        # 2. Quantize fused 3D MoE experts in parallel across all E experts (OLMoE / Gemma-4)
         for name, mod in self.fused_experts:
             n_exp = int(mod.num_experts)
+
+            # gate_up_proj [E, N_gu, K_gu]
             w_gu_all = self.store.load_f32(f"{name}.gate_up_proj")
-            w_dn_all = self.store.load_f32(f"{name}.down_proj")
             e_n_gu, e_k_gu = w_gu_all.shape[1], w_gu_all.shape[2]
-            e_n_dn, e_k_dn = w_dn_all.shape[1], w_dn_all.shape[2]
-            k_gu_out = int(self.euq.lib.euq_batch_padded_k(codec, hblk, e_k_gu)) if is_w4a4 else e_k_gu
-            k_dn_out = int(self.euq.lib.euq_batch_padded_k(codec, hblk, e_k_dn)) if is_w4a4 else e_k_dn
-
-            gu_q = np.empty((n_exp, e_n_gu, k_gu_out), dtype=np.float32)
-            dn_q = np.empty((n_exp, e_n_dn, k_dn_out), dtype=np.float32)
-            s_gu_all = np.ones((n_exp, k_gu_out), dtype=np.float32)
-            s_dn_all = np.ones((n_exp, k_dn_out), dtype=np.float32)
-
+            rms_gu_3d = None
+            if use_calib and f"{name}.gate_up_proj.0" in rms_map:
+                rms_gu_3d = np.stack([rms_map[f"{name}.gate_up_proj.{e}"] for e in range(n_exp)], axis=0)
+            gu_q, s_gu_all, res_gu = self.euq.batch_quant_dequant_3d(
+                w_gu_all, rms_gu_3d, moe_codec,
+                hadamard_blk=hblk, w4a4_mode=1 if is_w4a4 else 0,
+                return_rotated=1 if is_w4a4 else 0,
+                cd_iters=2 if use_calib else 0, u_ridge=0.05, n_threads=self.threads,
+            )
+            del w_gu_all, rms_gu_3d
+            np_m = e_n_gu * e_k_gu
             for e in range(n_exp):
-                rg = rms_map.get(f"{name}.gate_up_proj.{e}") if use_calib else None
-                wo, so, res = self.euq.batch_quant_dequant(
-                    w_gu_all[e], rg, codec,
-                    hadamard_blk=hblk, w4a4_mode=1 if is_w4a4 else 0,
-                    return_rotated=1 if is_w4a4 else 0,
-                    cd_iters=2 if use_calib else 0, u_ridge=0.05, n_threads=self.threads,
-                )
-                gu_q[e] = wo
-                s_gu_all[e] = so
-                np_m = e_n_gu * e_k_gu
                 tot_params += np_m
-                tot_bits += np_m * float(res.effective_bpw)
-                w_sqnr_num += np_m * float(res.weighted_sqnr_db)
-                u_sqnr_num += np_m * float(res.unweighted_sqnr_db)
-                alpha_sum += float(res.chosen_alpha)
+                tot_bits += np_m * float(res_gu[e].effective_bpw)
+                w_sqnr_num += np_m * float(res_gu[e].weighted_sqnr_db)
+                u_sqnr_num += np_m * float(res_gu[e].unweighted_sqnr_db)
+                alpha_sum += float(res_gu[e].chosen_alpha)
                 n_mats += 1
-
-                rd = rms_map.get(f"{name}.down_proj.{e}") if use_calib else None
-                wo2, so2, res2 = self.euq.batch_quant_dequant(
-                    w_dn_all[e], rd, codec,
-                    hadamard_blk=hblk, w4a4_mode=1 if is_w4a4 else 0,
-                    return_rotated=1 if is_w4a4 else 0,
-                    cd_iters=2 if use_calib else 0, u_ridge=0.05, n_threads=self.threads,
-                )
-                dn_q[e] = wo2
-                s_dn_all[e] = so2
-                np_m2 = e_n_dn * e_k_dn
-                tot_params += np_m2
-                tot_bits += np_m2 * float(res2.effective_bpw)
-                w_sqnr_num += np_m2 * float(res2.weighted_sqnr_db)
-                u_sqnr_num += np_m2 * float(res2.unweighted_sqnr_db)
-                alpha_sum += float(res2.chosen_alpha)
-                n_mats += 1
-
+            gu_t = torch.from_numpy(gu_q).to(device=self.device, dtype=torch.bfloat16)
+            del gu_q
             with torch.no_grad():
-                mod.gate_up_proj = nn.Parameter(
-                    torch.from_numpy(gu_q).to(device=self.device, dtype=torch.bfloat16), requires_grad=False
-                )
-                mod.down_proj = nn.Parameter(
-                    torch.from_numpy(dn_q).to(device=self.device, dtype=torch.bfloat16), requires_grad=False
-                )
+                if mod.gate_up_proj.shape == gu_t.shape:
+                    mod.gate_up_proj.data.copy_(gu_t)
+                else:
+                    mod.gate_up_proj = nn.Parameter(gu_t, requires_grad=False)
+            del gu_t
+
+            # down_proj [E, N_dn, K_dn]
+            w_dn_all = self.store.load_f32(f"{name}.down_proj")
+            e_n_dn, e_k_dn = w_dn_all.shape[1], w_dn_all.shape[2]
+            rms_dn_3d = None
+            if use_calib and f"{name}.down_proj.0" in rms_map:
+                rms_dn_3d = np.stack([rms_map[f"{name}.down_proj.{e}"] for e in range(n_exp)], axis=0)
+            dn_q, s_dn_all, res_dn = self.euq.batch_quant_dequant_3d(
+                w_dn_all, rms_dn_3d, moe_codec,
+                hadamard_blk=hblk, w4a4_mode=1 if is_w4a4 else 0,
+                return_rotated=1 if is_w4a4 else 0,
+                cd_iters=2 if use_calib else 0, u_ridge=0.05, n_threads=self.threads,
+            )
+            del w_dn_all, rms_dn_3d
+            np_m2 = e_n_dn * e_k_dn
+            for e in range(n_exp):
+                tot_params += np_m2
+                tot_bits += np_m2 * float(res_dn[e].effective_bpw)
+                w_sqnr_num += np_m2 * float(res_dn[e].weighted_sqnr_db)
+                u_sqnr_num += np_m2 * float(res_dn[e].unweighted_sqnr_db)
+                alpha_sum += float(res_dn[e].chosen_alpha)
+                n_mats += 1
+            dn_t = torch.from_numpy(dn_q).to(device=self.device, dtype=torch.bfloat16)
+            del dn_q
+            with torch.no_grad():
+                if mod.down_proj.shape == dn_t.shape:
+                    mod.down_proj.data.copy_(dn_t)
+                else:
+                    mod.down_proj = nn.Parameter(dn_t, requires_grad=False)
+            del dn_t
+            empty_device_cache(self.device)
 
             if is_w4a4:
                 self.orig_expert_forwards[name] = mod.forward
@@ -1048,8 +1171,8 @@ class ModelQuantController:
                     def w4a4_forward(hidden_states, top_k_index, top_k_weights):
                         final_hidden_states = torch.zeros_like(hidden_states)
                         with torch.no_grad():
-                            expert_mask = F.one_hot(top_k_index, num_classes=m_ref.num_experts).permute(2, 1, 0)
-                            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+                            expert_mask = F.one_hot(top_k_index, num_classes=m_ref.num_experts + 1).permute(2, 1, 0)
+                            expert_hit = torch.greater(expert_mask[:m_ref.num_experts].sum(dim=(-1, -2)), 0).nonzero()
                         for expert_idx in expert_hit:
                             e = int(expert_idx[0].item())
                             if e >= m_ref.num_experts:
@@ -1201,11 +1324,18 @@ def eval_wikitext2_ppl(
     seq_len: int = 512,
     stride: int = 512,
     batch_size: int = 4,
+    max_chunks: int = 0,
+    prefix_ids: list[int] | None = None,
 ) -> dict:
     """Evaluates standard WikiText-2 test perplexity over fixed-length chunks."""
     n_total = len(test_ids)
     starts = list(range(0, max(0, n_total - seq_len + 1), stride))
+    n_full_chunks = len(starts)
+    if max_chunks > 0 and max_chunks < n_full_chunks:
+        starts = starts[:max_chunks]
     n_chunks = len(starts)
+    pref = list(prefix_ids) if prefix_ids else []
+    pref_len = len(pref)
     total_nll = 0.0
     total_pred_tokens = 0
 
@@ -1215,13 +1345,14 @@ def eval_wikitext2_ppl(
         for b0 in range(0, n_chunks, batch_size):
             b_starts = starts[b0 : b0 + batch_size]
             batch = torch.tensor(
-                [test_ids[s : s + seq_len] for s in b_starts],
+                [pref + test_ids[s : s + seq_len] for s in b_starts],
                 dtype=torch.long,
                 device=device,
             )
             out = model(input_ids=batch, use_cache=False)
-            logits = out.logits[:, :-1, :].to(torch.float32)
-            targets = batch[:, 1:]
+            # Score strictly the WikiText-2 test tokens (never the optional framing prefix)
+            logits = out.logits[:, pref_len:-1, :].to(torch.float32)
+            targets = batch[:, pref_len + 1 :]
             # When stride < seq_len, score only the newly exposed tail `stride` tokens
             if stride < seq_len and b0 > 0:
                 keep = min(stride, seq_len - 1)
@@ -1234,6 +1365,14 @@ def eval_wikitext2_ppl(
             )
             total_nll += float(loss_sum.item())
             total_pred_tokens += int(targets.numel())
+            done_c = min(b0 + batch_size, n_chunks)
+            if n_chunks >= 64 and (done_c == n_chunks or (done_c % 64) < batch_size):
+                el = time.time() - t0
+                print(
+                    f"    [ppl] {done_c}/{n_chunks} chunks ({total_pred_tokens} toks, "
+                    f"{el:.1f}s, {total_pred_tokens/max(1e-6, el):.0f} tok/s)",
+                    flush=True,
+                )
 
     avg_nll = total_nll / max(1, total_pred_tokens)
     ppl = math.exp(min(avg_nll, 80.0))
@@ -1241,9 +1380,12 @@ def eval_wikitext2_ppl(
         "ppl": round(ppl, 4),
         "avg_nll": round(avg_nll, 6),
         "n_eval_tokens": total_pred_tokens,
+        "full_test_tokens": n_total,
         "n_chunks": n_chunks,
+        "n_full_chunks": n_full_chunks,
         "seq_len": seq_len,
         "stride": stride,
+        "prefix_len": pref_len,
         "elapsed_s": round(time.time() - t0, 2),
     }
 
@@ -1444,10 +1586,15 @@ def main():
     ap.add_argument("--ppl-seq-len", type=int, default=512, help="WikiText-2 test chunk length (default: 512)")
     ap.add_argument("--ppl-stride", type=int, default=512, help="WikiText-2 test stride (default: 512)")
     ap.add_argument("--ppl-batch-size", type=int, default=2, help="WikiText-2 test batch size (default: 2)")
+    ap.add_argument("--ppl-max-chunks", type=int, default=0, help="Max WikiText-2 test chunks (0 = full test split)")
+    ap.add_argument("--ppl-prefix", default="", help="Optional framing prefix prepended to chunks (not scored; e.g. Gemma-4 chat header)")
     ap.add_argument("--max-new-tokens", type=int, default=192, help="Greedy prose generation length (default: 192)")
-    ap.add_argument("--threads", type=int, default=16, help="OpenMP threads for libeuq_imix.so (default: 16)")
+    ap.add_argument("--threads", type=int, default=16, help="OpenMP/pthread threads for libeuq_imix (default: 16)")
     ap.add_argument("--device", default="cuda:0", help="PyTorch device (default: cuda:0)")
     ap.add_argument("--skip-self-test", action="store_true", help="Skip startup W4A4 identity/oracle self-tests")
+    ap.add_argument("--append-to", default=None, help="Existing JSON receipt to merge new methods into (reuses BF16 PPL)")
+    ap.add_argument("--save-imatrix", default=None, help="Optional .npz path to save calibrated imatrix")
+    ap.add_argument("--load-imatrix", default=None, help="Optional .npz path to load pre-calibrated imatrix")
     args = ap.parse_args()
 
     methods = [m.strip() for m in args.methods.split(",") if m.strip()]
@@ -1483,15 +1630,18 @@ def main():
     archs = " ".join(getattr(cfg, "architectures", []) or [])
     is_vlm = ("ConditionalGeneration" in archs) and (AutoModelForImageTextToText is not None)
     model_cls = AutoModelForImageTextToText if is_vlm else AutoModelForCausalLM
+    use_dmap = {"": str(device)} if device.type == "mps" else None
     model = model_cls.from_pretrained(
         load_path,
         dtype=torch.bfloat16,
-        device_map=None,
+        device_map=use_dmap,
+        low_cpu_mem_usage=True,
         local_files_only=os.path.exists(load_path),
     )
     if tmp_idx_dir:
         shutil.rmtree(tmp_idx_dir, ignore_errors=True)
-    model.to(device)
+    if use_dmap is None:
+        model.to(device)
     model.eval()
     print(f"[bench] Loaded {model_cls.__name__} in {time.time() - t_load0:.1f}s", flush=True)
 
@@ -1525,14 +1675,27 @@ def main():
         with open(test_txt, "r", encoding="utf-8") as f:
             test_text = f.read()
         test_ids = tokenizer.encode(test_text, add_special_tokens=False)
-        print(f"[bench] WikiText-2 test encoded: {len(test_ids)} tokens", flush=True)
+        prefix_ids = tokenizer.encode(args.ppl_prefix, add_special_tokens=False) if args.ppl_prefix else []
+        print(f"[bench] WikiText-2 test encoded: {len(test_ids)} tokens (prefix_len={len(prefix_ids)})", flush=True)
 
-        # Collect disjoint calibration imatrix on WikiText-2 train
-        rms_map, calib_meta = collect_imatrix(
-            model, tokenizer, train_txt, linears, fused_experts, device,
-            n_seqs=args.calib_seqs, seq_len=args.calib_seq_len,
-        )
-        print(f"[bench] Calibration imatrix done: {calib_meta}", flush=True)
+        # Collect or load disjoint calibration imatrix on WikiText-2 train
+        if args.load_imatrix and os.path.isfile(args.load_imatrix):
+            npz = np.load(args.load_imatrix, allow_pickle=False)
+            rms_map = {k: npz[k].astype(np.float32) for k in npz.files if k != "__meta_json__"}
+            calib_meta = json.loads(str(npz["__meta_json__"].item())) if "__meta_json__" in npz.files else {
+                "source": os.path.basename(args.load_imatrix), "n_recorded_tensors": len(rms_map)
+            }
+            print(f"[bench] Loaded cached imatrix ({len(rms_map)} tensors) from {args.load_imatrix}", flush=True)
+        else:
+            rms_map, calib_meta = collect_imatrix(
+                model, tokenizer, train_txt, linears, fused_experts, device,
+                n_seqs=args.calib_seqs, seq_len=args.calib_seq_len, prefix_ids=prefix_ids,
+            )
+            print(f"[bench] Calibration imatrix done: {calib_meta}", flush=True)
+            if args.save_imatrix:
+                os.makedirs(os.path.dirname(os.path.abspath(args.save_imatrix)), exist_ok=True)
+                np.savez(args.save_imatrix, **rms_map, __meta_json__=np.array(json.dumps(calib_meta)))
+                print(f"[bench] Saved calibration imatrix -> {args.save_imatrix}", flush=True)
 
         w4a4_ctx = GpuW4A4Context(euq, device)
         controller = ModelQuantController(
@@ -1542,6 +1705,21 @@ def main():
         bf16_ref = None
         bf16_ppl = None
         results_by_method = {}
+        existing_bf16_entry = None
+        if args.append_to and os.path.isfile(args.append_to):
+            with open(args.append_to, "r", encoding="utf-8") as f:
+                existing_payload = json.load(f)
+            results_by_method = dict(existing_payload.get("results", {}))
+            if "bf16" in results_by_method:
+                existing_bf16_entry = results_by_method["bf16"]
+                bf16_ppl = float(existing_bf16_entry["wikitext2_test"]["ppl"])
+            if "calibration" in existing_payload and not args.load_imatrix:
+                calib_meta = existing_payload["calibration"]
+            print(
+                f"[bench] Append mode: loaded {len(results_by_method)} prior methods from {args.append_to} "
+                f"(BF16 PPL={bf16_ppl})",
+                flush=True,
+            )
 
         # Bandwidth / size accounting helper (exempt params stay BF16 = 16 bpw)
         bf16_quant_bytes = quant_params * 2.0
@@ -1551,13 +1729,22 @@ def main():
         nvfp4_total_bytes = nvfp4_quant_bytes + bf16_exempt_bytes
 
         for method in methods:
+            if method == "bf16" and existing_bf16_entry is not None:
+                print(f"\n--- Building BF16 logit reference (reusing cached BF16 PPL={bf16_ppl:.4f}) ---", flush=True)
+                _, _, new_ref = eval_prose_and_kl(
+                    model, tokenizer, device, max_new_tokens=args.max_new_tokens, bf16_ref=None
+                )
+                bf16_ref = new_ref
+                continue
             print(f"\n--- Running [{args.label}] method={method} ({METHOD_SPECS[method]['display']}) ---", flush=True)
             q_stats = controller.apply_method(method, rms_map)
-            torch.cuda.empty_cache()
+            empty_device_cache(device)
 
             ppl_res = eval_wikitext2_ppl(
                 model, test_ids, device,
-                seq_len=args.ppl_seq_len, stride=args.ppl_stride, batch_size=args.ppl_batch_size,
+                seq_len=args.ppl_seq_len, stride=args.ppl_stride,
+                batch_size=args.ppl_batch_size, max_chunks=args.ppl_max_chunks,
+                prefix_ids=prefix_ids,
             )
             prose_list, logit_res, new_ref = eval_prose_and_kl(
                 model, tokenizer, device, max_new_tokens=args.max_new_tokens, bf16_ref=bf16_ref
@@ -1617,37 +1804,42 @@ def main():
                 f"KL={logit_res['mean_kl']:.5f} Top1={logit_res['top1_acc_pct']:.2f}% | "
                 f"wSQNR={q_stats['weighted_output_sqnr_db']:.2f}dB alpha={q_stats['mean_alpha']:.2f} | "
                 f"bpw={eff_bpw_q:.2f} ({entry['memory']['total_model_gib']:.2f}GiB) | "
-                f"prose={n_coh}/5 coh, {n_task}/5 task, loops={n_loops}",
+                f"prose={n_coh}/5 coh, {n_task}/5 task, loops={n_loops} | "
+                f"q={q_stats['quant_elapsed_s']:.1f}s ppl={ppl_res['elapsed_s']:.1f}s",
                 flush=True,
             )
 
+            # Incremental atomic checkpoint after each method
+            os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+            partial = {
+                "model_label": args.label,
+                "architecture": archs,
+                "model_type": getattr(cfg, "model_type", ""),
+                "total_params": int(total_model_params),
+                "quantized_params": int(quant_params),
+                "exempt_params": int(exempt_params),
+                "quantized_param_fraction": round(quant_frac, 4),
+                "n_linear_modules": len(linears),
+                "n_fused_moe_blocks": len(fused_experts),
+                "bf16_total_gib": round(bf16_total_bytes / (1 << 30), 4),
+                "bf16_quant_gib": round(bf16_quant_bytes / (1 << 30), 4),
+                "ppl_prefix": args.ppl_prefix,
+                "self_test": self_test_res,
+                "calibration": calib_meta,
+                "methods_order": list(results_by_method.keys()),
+                "results": results_by_method,
+            }
+            tmp_out = args.out + ".tmp"
+            with open(tmp_out, "w", encoding="utf-8") as f:
+                json.dump(partial, f, indent=2)
+            os.replace(tmp_out, args.out)
+
         controller.clear_hooks()
-        payload = {
-            "model_label": args.label,
-            "architecture": archs,
-            "model_type": getattr(cfg, "model_type", ""),
-            "total_params": int(total_model_params),
-            "quantized_params": int(quant_params),
-            "exempt_params": int(exempt_params),
-            "quantized_param_fraction": round(quant_frac, 4),
-            "n_linear_modules": len(linears),
-            "n_fused_moe_blocks": len(fused_experts),
-            "bf16_total_gib": round(bf16_total_bytes / (1 << 30), 4),
-            "bf16_quant_gib": round(bf16_quant_bytes / (1 << 30), 4),
-            "self_test": self_test_res,
-            "calibration": calib_meta,
-            "methods_order": methods,
-            "results": results_by_method,
-        }
-        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
         print(f"\n[DONE] Saved full benchmark receipt -> {args.out}", flush=True)
     finally:
         store.close()
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        empty_device_cache(device)
 
 
 if __name__ == "__main__":

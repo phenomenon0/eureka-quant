@@ -514,6 +514,71 @@ static void test_eukc_v1_compat(const char* tmp_dir) {
           "Batch return_rotated=1 W4A4 output valid (hblk=%u, alpha=%.2f, wSQNR=%.2fdB)",
           bres_rot.hadamard_blk, (double)bres_rot.chosen_alpha, bres_rot.weighted_sqnr_db);
 
+    // 4. Batched 3D MoE expert API matches 2D API bit-for-bit across threads
+    {
+      const uint64_t E3 = 8ull, N3 = 16ull, K3 = 100ull;
+      float* W3   = (float*)xmalloc((size_t)(E3 * N3 * K3) * sizeof(float));
+      float* rms3 = (float*)xmalloc((size_t)(E3 * K3) * sizeof(float));
+      float* out3 = (float*)xmalloc((size_t)(E3 * N3 * K3) * sizeof(float));
+      float* ref3 = (float*)xmalloc((size_t)(N3 * K3) * sizeof(float));
+      EuqBatchResult res3[8];
+      for (uint64_t i = 0ull; i < E3 * N3 * K3; i++) W3[i] = rng_norm(&brng) * 0.04f;
+      for (uint64_t e = 0ull; e < E3; e++) {
+        for (uint64_t k = 0ull; k < K3; k++) rms3[e * K3 + k] = (k == 5ull) ? 50.0f : 1.0f;
+      }
+      EuqBatchOpts opt3;
+      euq_batch_opts_default(EUQ_BATCH_EUQ_NVFP4_PLUS, &opt3);
+      opt3.n_threads = 4;
+      int rc3 = euq_imix_batch_quant_dequant_3d(W3, E3, N3, K3, rms3, &opt3, out3, NULL, res3);
+      float max_diff3 = 0.0f;
+      EuqBatchOpts opt1 = opt3;
+      opt1.n_threads = 1;
+      for (uint64_t e = 0ull; e < E3 && rc3 == 0; e++) {
+        EuqBatchResult r1e;
+        if (euq_imix_batch_quant_dequant(W3 + e * N3 * K3, N3, K3, rms3 + e * K3, &opt1, ref3, NULL, &r1e) != 0) {
+          rc3 = -1;
+          break;
+        }
+        for (uint64_t i = 0ull; i < N3 * K3; i++) {
+          float d = fabsf(out3[e * N3 * K3 + i] - ref3[i]);
+          if (d > max_diff3) max_diff3 = d;
+        }
+      }
+      CHECK(rc3 == 0 && max_diff3 == 0.0f && res3[0].weighted_sqnr_db > 30.0,
+            "Batch 3D MoE API (E=%llu, n_threads=4) matches 2D bit-for-bit (max_diff=%.2e, wSQNR=%.2fdB)",
+            (unsigned long long)E3, (double)max_diff3, res3[0].weighted_sqnr_db);
+      free(W3); free(rms3); free(out3); free(ref3);
+    }
+
+    // 5. FFI `.eukc v1` LLM cartridge writer round-trip + CRC32C strict open
+    {
+      char ffi_path[512], ffi_err[256] = {0};
+      snprintf(ffi_path, sizeof ffi_path, "%s/test_ffi_writer.eukc", tmp_dir);
+      EuqLlmSpec sp4 = {
+        EUQ_FMT_NF4_PRMT,
+        EUQ_TFLAG_HADAMARD | EUQ_TFLAG_WARP_SWIZZLE | EUQ_TFLAG_SPLIT_PLANE,
+        64u, 64u, EUQ_LLM_RHT_SEED, EUQ_CB_LM4
+      };
+      EuqLlmLayout lay4;
+      euq_llm_mat_layout(&sp4, 16ull, 128ull, &lay4);
+      uint8_t* pb4 = (uint8_t*)xcalloc(1u, (size_t)lay4.total_bytes);
+      float* W128 = (float*)xmalloc(16u * 128u * sizeof(float));
+      for (int i = 0; i < 16 * 128; i++) W128[i] = rng_norm(&brng) * 0.05f;
+      int pk = euq_llm_pack_matrix(W128, 16ull, 128ull, &sp4, pb4, (size_t)lay4.total_bytes);
+      EuqLlmEukcWriter* ew = euq_llm_eukc_begin("ffi-unit", "euq-12gb", 16ull * 128ull * 2ull, "{\"unit\":true}");
+      int add_rc = ew ? euq_llm_eukc_add_tensor(ew, "L0.q_proj", 16ull, 128ull, &sp4, pb4, (size_t)lay4.total_bytes,
+                                                22.0f, 0.996f, 0.08f, (float)lay4.effective_bpw) : -1;
+      int fin_rc = ew ? euq_llm_eukc_finalize(ew, ffi_path, (float)lay4.effective_bpw, 22.0f, 22.0f, 0.996f, 0.996f,
+                                              ffi_err, sizeof ffi_err) : -1;
+      euq_llm_eukc_free(ew);
+      euq_file_t ef;
+      int op_rc = euq_open(&ef, ffi_path, EUQ_OPEN_VERIFY_DATA_CRC | EUQ_OPEN_STRICT_QUALITY, ffi_err, sizeof ffi_err);
+      int ok_ffi = (pk == 0 && add_rc == 0 && fin_rc == 0 && op_rc == 0 && ef.hdr.n_tensors == 1u);
+      if (op_rc == 0) euq_close(&ef);
+      CHECK(ok_ffi, "FFI euq_llm_eukc_{begin,add_tensor,finalize,free} strict CRC32C round-trip PASS (%s)", ffi_err);
+      free(pb4); free(W128);
+    }
+
     free(Wb); free(Xb); free(rmb); free(W_dq_nv); free(W_dq_lm4);
     free(s_id); free(signs); free(H16); free(W_rot); free(X_rot); free(Y_ref); free(Y_id);
     free(W_rq); free(s_rq);

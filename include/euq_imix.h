@@ -216,6 +216,31 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
                                  float* W_dq_out, float* out_chan_scale,
                                  EuqBatchResult* out_res);
 
+// Batched 3D MoE expert quantize + dequantize across E experts in parallel:
+//   - W_f32: [E, N, K] contiguous FP32
+//   - act_rms: optional [E, K] contiguous FP32 (or NULL)
+//   - W_dq_out: [E, N, out_cols] where out_cols = return_rotated ? padded_k : K
+//   - out_chan_scale: optional [E, out_cols]
+//   - out_res: optional [E] per-expert EuqBatchResult
+int euq_imix_batch_quant_dequant_3d(const float* W_f32, uint64_t E, uint64_t N, uint64_t K,
+                                    const float* act_rms, const EuqBatchOpts* opts,
+                                    float* W_dq_out, float* out_chan_scale,
+                                    EuqBatchResult* out_res);
+
+// ---- Opaque `.eukc v1` LLM Cartridge Writer (FFI-Friendly C11 ABI) ----------
+typedef struct EuqLlmEukcWriter EuqLlmEukcWriter;
+
+EuqLlmEukcWriter* euq_llm_eukc_begin(const char* model_name, const char* recipe_name,
+                                     uint64_t source_bytes, const char* meta_json);
+int  euq_llm_eukc_add_tensor(EuqLlmEukcWriter* w, const char* name, uint64_t N, uint64_t K,
+                             const EuqLlmSpec* spec, const uint8_t* packed_buf, size_t packed_bytes,
+                             float sqnr_db, float cosine_sim, float rms_rel_err, float effective_bpw);
+int  euq_llm_eukc_finalize(EuqLlmEukcWriter* w, const char* out_path,
+                           float avg_bpw, float mean_sqnr_db, float min_sqnr_db,
+                           float mean_cosine, float min_cosine,
+                           char* err, size_t err_cap);
+void euq_llm_eukc_free(EuqLlmEukcWriter* w);
+
 #ifdef __cplusplus
 }
 #endif

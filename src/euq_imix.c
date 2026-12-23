@@ -8,6 +8,10 @@
 //   - 100% `.eukc v1` drop-in packers for LM4, H4, NF4, E2M1, E3M0, Q3H, Q25H, Q8_SPLIT
 //     (zero decode kernel change, bit-exact with `euq_llm_gemv_q8` & GPU kernels)
 
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "euq_imix.h"
 
 #include <float.h>
@@ -17,6 +21,9 @@
 #include <string.h>
 #ifdef _OPENMP
 #include <omp.h>
+#elif !defined(_WIN32)
+#include <pthread.h>
+#include <unistd.h>
 #endif
 
 // ---- Exact OCP FP4 E2M1 & FP8 E4M3FN Tables ---------------------------------
@@ -1921,6 +1928,136 @@ int euq_imix_fill_wht_matrix(uint32_t B, float* out_W) {
   return 0;
 }
 
+static int batch_resolve_threads(int req) {
+  int nt = req;
+  if (nt <= 0) {
+#ifdef _OPENMP
+    nt = omp_get_max_threads();
+#elif !defined(_WIN32)
+    long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    nt = (nc > 0L) ? (int)nc : 1;
+#else
+    nt = 1;
+#endif
+  }
+  if (nt < 1) nt = 1;
+  if (nt > 256) nt = 256;
+  return nt;
+}
+
+#if !defined(_OPENMP) && !defined(_WIN32)
+typedef struct BatchP1Task {
+  const float* W_f32;
+  const float* s_pad;
+  uint64_t     K;
+  uint64_t     K_pad;
+  uint64_t     r_begin;
+  uint64_t     r_end;
+  uint32_t     hblk;
+  uint32_t     seed;
+  float        amax_out;
+  int          oom;
+} BatchP1Task;
+
+static void* batch_p1_worker(void* arg) {
+  BatchP1Task* t = (BatchP1Task*)arg;
+  float* rb = (float*)malloc((size_t)t->K_pad * sizeof(float));
+  if (!rb) { t->oom = 1; return NULL; }
+  float loc_max = 0.0f;
+  for (uint64_t ri = t->r_begin; ri < t->r_end; ri++) {
+    const float* wr = t->W_f32 + (size_t)ri * (size_t)t->K;
+    for (uint64_t k = 0ull; k < t->K; k++) rb[k] = wr[k] * t->s_pad[k];
+    for (uint64_t k = t->K; k < t->K_pad; k++) rb[k] = 0.0f;
+    if (t->hblk > 0u) (void)euq_imix_fwht_forward(rb, t->K_pad, t->hblk, t->seed);
+    for (uint64_t k = 0ull; k < t->K_pad; k++) {
+      float a = fabsf(rb[k]);
+      if (a > loc_max) loc_max = a;
+    }
+  }
+  free(rb);
+  t->amax_out = loc_max;
+  return NULL;
+}
+
+typedef struct BatchP2Task {
+  const float*      W_f32;
+  const float*      act_rms;
+  const float*      s_pad;
+  const float*      u_ptr;
+  const float*      W_mat;
+  const EuqLlmSpec* llm_spec;
+  float*            W_dq_out;
+  uint64_t          K;
+  uint64_t          K_pad;
+  uint64_t          r_begin;
+  uint64_t          r_end;
+  uint32_t          hblk;
+  uint32_t          seed;
+  uint32_t          nv_mode;
+  float             gs;
+  int               is_nv;
+  int               cd_it;
+  int               return_rotated;
+  int               want_stats;
+  double            w_sig;
+  double            w_err;
+  double            u_sig;
+  double            u_err;
+  int               oom;
+} BatchP2Task;
+
+static void* batch_p2_worker(void* arg) {
+  BatchP2Task* t = (BatchP2Task*)arg;
+  float*    rb   = (float*)malloc((size_t)t->K_pad * sizeof(float));
+  float*    dq   = (float*)malloc((size_t)t->K_pad * sizeof(float));
+  uint8_t*  cb   = (uint8_t*)malloc((size_t)t->K_pad);
+  uint8_t*  zb   = (uint8_t*)malloc((size_t)(t->K_pad / 2ull + 1ull));
+  uint16_t* sc16 = (uint16_t*)malloc((size_t)(t->K_pad / 16ull + 1ull) * sizeof(uint16_t));
+  uint8_t*  sc8  = (uint8_t*)malloc((size_t)(t->K_pad / 16ull + 1ull));
+  if (!rb || !dq || !cb || !zb || !sc16 || !sc8) {
+    t->oom = 1;
+  } else {
+    double l_ws = 0.0, l_we = 0.0, l_us = 0.0, l_ue = 0.0;
+    for (uint64_t ri = t->r_begin; ri < t->r_end; ri++) {
+      const float* wr = t->W_f32 + (size_t)ri * (size_t)t->K;
+      for (uint64_t k = 0ull; k < t->K; k++) rb[k] = wr[k] * t->s_pad[k];
+      for (uint64_t k = t->K; k < t->K_pad; k++) rb[k] = 0.0f;
+      if (t->hblk > 0u) (void)euq_imix_fwht_forward(rb, t->K_pad, t->hblk, t->seed);
+
+      if (t->is_nv) {
+        nvfp4_quant_row(rb, t->u_ptr, t->W_mat, t->K_pad, t->nv_mode, t->hblk, t->gs, t->cd_it, cb, sc8, dq);
+      } else {
+        imix_quant_llm_row(rb, t->u_ptr, t->W_mat, t->K_pad, t->llm_spec, t->cd_it, cb, zb, sc16, dq);
+      }
+
+      if (t->return_rotated) {
+        memcpy(t->W_dq_out + (size_t)ri * (size_t)t->K_pad, dq, (size_t)t->K_pad * sizeof(float));
+      }
+      if (!t->return_rotated || t->want_stats) {
+        if (t->hblk > 0u) (void)euq_imix_fwht_inverse(dq, t->K_pad, t->hblk, t->seed);
+        float* dst_r = t->return_rotated ? NULL : (t->W_dq_out + (size_t)ri * (size_t)t->K);
+        for (uint64_t k = 0ull; k < t->K; k++) {
+          float wh = dq[k] / t->s_pad[k];
+          if (dst_r) dst_r[k] = wh;
+          if (t->want_stats) {
+            double wt = (double)wr[k];
+            double e  = wt - (double)wh;
+            double dj = t->act_rms ? ((double)t->act_rms[k] * (double)t->act_rms[k]) : 1.0;
+            l_ws += dj * wt * wt;
+            l_we += dj * e * e;
+            l_us += wt * wt;
+            l_ue += e * e;
+          }
+        }
+      }
+    }
+    t->w_sig = l_ws; t->w_err = l_we; t->u_sig = l_us; t->u_err = l_ue;
+  }
+  free(rb); free(dq); free(cb); free(zb); free(sc16); free(sc8);
+  return NULL;
+}
+#endif
+
 int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
                                  const float* act_rms, const EuqBatchOpts* opts_in,
                                  float* W_dq_out, float* out_chan_scale,
@@ -2073,22 +2210,19 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
 
   // Pass 1 (NVFP4 only): global scale across all N rows in parallel
   float gs = 0.0f;
+  int   nt_eff = batch_resolve_threads(opts.n_threads);
   if (is_nv) {
     float amax_all = 0.0f;
     int   oom1 = 0;
 #ifdef _OPENMP
-    int nt = (opts.n_threads > 0) ? opts.n_threads : omp_get_max_threads();
-    #pragma omp parallel num_threads(nt) reduction(max:amax_all) reduction(|:oom1)
-#endif
+    #pragma omp parallel num_threads(nt_eff) reduction(max:amax_all) reduction(|:oom1)
     {
       float* rb = (float*)malloc((size_t)K_pad * sizeof(float));
       if (!rb) {
         oom1 = 1;
       } else {
         float loc_max = 0.0f;
-#ifdef _OPENMP
         #pragma omp for schedule(static)
-#endif
         for (int64_t ri = 0; ri < (int64_t)N; ri++) {
           const float* wr = W_f32 + (size_t)ri * (size_t)K;
           for (uint64_t k = 0ull; k < K; k++) rb[k] = wr[k] * s_pad[k];
@@ -2103,6 +2237,59 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
         free(rb);
       }
     }
+#elif !defined(_WIN32)
+    int n_use = (nt_eff > (int)N) ? (int)N : nt_eff;
+    if (n_use > 1 && N >= 4ull) {
+      pthread_t   tids[256];
+      BatchP1Task tasks[256];
+      int created[256];
+      uint64_t chunk = (N + (uint64_t)n_use - 1ull) / (uint64_t)n_use;
+      for (int ti = 0; ti < n_use; ti++) {
+        uint64_t rb_i = (uint64_t)ti * chunk;
+        uint64_t re_i = rb_i + chunk;
+        if (rb_i > N) rb_i = N;
+        if (re_i > N) re_i = N;
+        tasks[ti] = (BatchP1Task){ W_f32, s_pad, K, K_pad, rb_i, re_i, hblk, seed, 0.0f, 0 };
+        created[ti] = 0;
+        if (rb_i < re_i) {
+          if (pthread_create(&tids[ti], NULL, batch_p1_worker, &tasks[ti]) == 0) {
+            created[ti] = 1;
+          } else {
+            batch_p1_worker(&tasks[ti]);
+          }
+        }
+      }
+      for (int ti = 0; ti < n_use; ti++) {
+        if (created[ti]) (void)pthread_join(tids[ti], NULL);
+        if (tasks[ti].amax_out > amax_all) amax_all = tasks[ti].amax_out;
+        oom1 |= tasks[ti].oom;
+      }
+    } else {
+      BatchP1Task t = { W_f32, s_pad, K, K_pad, 0ull, N, hblk, seed, 0.0f, 0 };
+      batch_p1_worker(&t);
+      amax_all = t.amax_out;
+      oom1 = t.oom;
+    }
+#else
+    {
+      float* rb = (float*)malloc((size_t)K_pad * sizeof(float));
+      if (!rb) {
+        oom1 = 1;
+      } else {
+        for (uint64_t ri = 0ull; ri < N; ri++) {
+          const float* wr = W_f32 + (size_t)ri * (size_t)K;
+          for (uint64_t k = 0ull; k < K; k++) rb[k] = wr[k] * s_pad[k];
+          for (uint64_t k = K; k < K_pad; k++) rb[k] = 0.0f;
+          if (hblk > 0u) (void)euq_imix_fwht_forward(rb, K_pad, hblk, seed);
+          for (uint64_t k = 0ull; k < K_pad; k++) {
+            float a = fabsf(rb[k]);
+            if (a > amax_all) amax_all = a;
+          }
+        }
+        free(rb);
+      }
+    }
+#endif
     if (oom1) {
       free(rms_pad); free(W_mat); free(s_pad); free(u_pad);
       return -1;
@@ -2115,19 +2302,14 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
     }
   }
 
-  // Pass 2: OpenMP parallel row quantization + dequantization + exact stats
+  // Pass 2: Parallel row quantization + dequantization + exact stats
   double w_sig = 0.0, w_err = 0.0, u_sig = 0.0, u_err = 0.0;
   int    oom2  = 0;
   uint32_t nv_mode = (opts.codec == EUQ_BATCH_NVFP4_RTN) ? (uint32_t)EUQ_NVFP4_STOCK_RTN :
                      (opts.codec == EUQ_BATCH_NVFP4_46)  ? (uint32_t)EUQ_NVFP4_FOUR_OVER_SIX :
                                                            (uint32_t)EUQ_NVFP4_EUQ_PLUS;
-#ifndef _OPENMP
-  (void)opts.n_threads;
-#endif
 #ifdef _OPENMP
-  int nt2 = (opts.n_threads > 0) ? opts.n_threads : omp_get_max_threads();
-  #pragma omp parallel num_threads(nt2) reduction(+:w_sig,w_err,u_sig,u_err) reduction(|:oom2)
-#endif
+  #pragma omp parallel num_threads(nt_eff) reduction(+:w_sig,w_err,u_sig,u_err) reduction(|:oom2)
   {
     float*    rb   = (float*)malloc((size_t)K_pad * sizeof(float));
     float*    dq   = (float*)malloc((size_t)K_pad * sizeof(float));
@@ -2139,9 +2321,7 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
       oom2 = 1;
     } else {
       double l_ws = 0.0, l_we = 0.0, l_us = 0.0, l_ue = 0.0;
-#ifdef _OPENMP
       #pragma omp for schedule(static)
-#endif
       for (int64_t ri = 0; ri < (int64_t)N; ri++) {
         const float* wr = W_f32 + (size_t)ri * (size_t)K;
         for (uint64_t k = 0ull; k < K; k++) rb[k] = wr[k] * s_pad[k];
@@ -2179,6 +2359,95 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
     }
     free(rb); free(dq); free(cb); free(zb); free(sc16); free(sc8);
   }
+#elif !defined(_WIN32)
+  {
+    int n_use = (nt_eff > (int)N) ? (int)N : nt_eff;
+    if (n_use > 1 && N >= 4ull) {
+      pthread_t   tids[256];
+      BatchP2Task tasks[256];
+      int created[256];
+      uint64_t chunk = (N + (uint64_t)n_use - 1ull) / (uint64_t)n_use;
+      for (int ti = 0; ti < n_use; ti++) {
+        uint64_t rb_i = (uint64_t)ti * chunk;
+        uint64_t re_i = rb_i + chunk;
+        if (rb_i > N) rb_i = N;
+        if (re_i > N) re_i = N;
+        tasks[ti] = (BatchP2Task){
+          W_f32, act_rms, s_pad, u_ptr, W_mat, &llm_spec, W_dq_out,
+          K, K_pad, rb_i, re_i, hblk, seed, nv_mode, gs, is_nv, cd_it,
+          opts.return_rotated ? 1 : 0, out_res ? 1 : 0,
+          0.0, 0.0, 0.0, 0.0, 0
+        };
+        created[ti] = 0;
+        if (rb_i < re_i) {
+          if (pthread_create(&tids[ti], NULL, batch_p2_worker, &tasks[ti]) == 0) {
+            created[ti] = 1;
+          } else {
+            batch_p2_worker(&tasks[ti]);
+          }
+        }
+      }
+      for (int ti = 0; ti < n_use; ti++) {
+        if (created[ti]) (void)pthread_join(tids[ti], NULL);
+        w_sig += tasks[ti].w_sig; w_err += tasks[ti].w_err;
+        u_sig += tasks[ti].u_sig; u_err += tasks[ti].u_err;
+        oom2 |= tasks[ti].oom;
+      }
+    } else {
+      BatchP2Task t = {
+        W_f32, act_rms, s_pad, u_ptr, W_mat, &llm_spec, W_dq_out,
+        K, K_pad, 0ull, N, hblk, seed, nv_mode, gs, is_nv, cd_it,
+        opts.return_rotated ? 1 : 0, out_res ? 1 : 0,
+        0.0, 0.0, 0.0, 0.0, 0
+      };
+      batch_p2_worker(&t);
+      w_sig = t.w_sig; w_err = t.w_err; u_sig = t.u_sig; u_err = t.u_err; oom2 = t.oom;
+    }
+  }
+#else
+  {
+    float*    rb   = (float*)malloc((size_t)K_pad * sizeof(float));
+    float*    dq   = (float*)malloc((size_t)K_pad * sizeof(float));
+    uint8_t*  cb   = (uint8_t*)malloc((size_t)K_pad);
+    uint8_t*  zb   = (uint8_t*)malloc((size_t)(K_pad / 2ull + 1ull));
+    uint16_t* sc16 = (uint16_t*)malloc((size_t)(K_pad / 16ull + 1ull) * sizeof(uint16_t));
+    uint8_t*  sc8  = (uint8_t*)malloc((size_t)(K_pad / 16ull + 1ull));
+    if (!rb || !dq || !cb || !zb || !sc16 || !sc8) {
+      oom2 = 1;
+    } else {
+      for (uint64_t ri = 0ull; ri < N; ri++) {
+        const float* wr = W_f32 + (size_t)ri * (size_t)K;
+        for (uint64_t k = 0ull; k < K; k++) rb[k] = wr[k] * s_pad[k];
+        for (uint64_t k = K; k < K_pad; k++) rb[k] = 0.0f;
+        if (hblk > 0u) (void)euq_imix_fwht_forward(rb, K_pad, hblk, seed);
+        if (is_nv) {
+          nvfp4_quant_row(rb, u_ptr, W_mat, K_pad, nv_mode, hblk, gs, cd_it, cb, sc8, dq);
+        } else {
+          imix_quant_llm_row(rb, u_ptr, W_mat, K_pad, &llm_spec, cd_it, cb, zb, sc16, dq);
+        }
+        if (opts.return_rotated) {
+          memcpy(W_dq_out + (size_t)ri * (size_t)K_pad, dq, (size_t)K_pad * sizeof(float));
+        }
+        if (!opts.return_rotated || out_res) {
+          if (hblk > 0u) (void)euq_imix_fwht_inverse(dq, K_pad, hblk, seed);
+          float* dst_r = opts.return_rotated ? NULL : (W_dq_out + (size_t)ri * (size_t)K);
+          for (uint64_t k = 0ull; k < K; k++) {
+            float wh = dq[k] / s_pad[k];
+            if (dst_r) dst_r[k] = wh;
+            if (out_res) {
+              double wt = (double)wr[k];
+              double e  = wt - (double)wh;
+              double dj = act_rms ? ((double)act_rms[k] * (double)act_rms[k]) : 1.0;
+              w_sig += dj * wt * wt; w_err += dj * e * e;
+              u_sig += wt * wt;      u_err += e * e;
+            }
+          }
+        }
+      }
+    }
+    free(rb); free(dq); free(cb); free(zb); free(sc16); free(sc8);
+  }
+#endif
 
   free(rms_pad); free(W_mat); free(s_pad); free(u_pad);
   if (oom2) return -1;
@@ -2200,4 +2469,241 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
     out_res->unweighted_sqnr_db = (u_err > 1e-30) ? (10.0 * log10((u_sig + 1e-30) / u_err)) : 99.0;
   }
   return 0;
+}
+
+#if !defined(_OPENMP) && !defined(_WIN32)
+typedef struct Batch3DShared {
+  const float*    W_f32;
+  const float*    act_rms;
+  EuqBatchOpts    sub_opts;
+  float*          W_dq_out;
+  float*          out_chan_scale;
+  EuqBatchResult* out_res;
+  uint64_t        E;
+  uint64_t        N;
+  uint64_t        K;
+  uint64_t        out_cols;
+  pthread_mutex_t mu;
+  uint64_t        next_e;
+  int             any_err;
+} Batch3DShared;
+
+static void* batch_3d_worker(void* arg) {
+  Batch3DShared* sh = (Batch3DShared*)arg;
+  for (;;) {
+    pthread_mutex_lock(&sh->mu);
+    uint64_t e = sh->next_e;
+    if (e < sh->E) sh->next_e = e + 1ull;
+    int err_so_far = sh->any_err;
+    pthread_mutex_unlock(&sh->mu);
+    if (e >= sh->E || err_so_far) break;
+
+    const float* w_e   = sh->W_f32 + (size_t)e * (size_t)(sh->N * sh->K);
+    const float* rms_e = sh->act_rms ? (sh->act_rms + (size_t)e * (size_t)sh->K) : NULL;
+    float*       out_e = sh->W_dq_out + (size_t)e * (size_t)(sh->N * sh->out_cols);
+    float*       sc_e  = sh->out_chan_scale ? (sh->out_chan_scale + (size_t)e * (size_t)sh->out_cols) : NULL;
+    EuqBatchResult* re = sh->out_res ? (&sh->out_res[e]) : NULL;
+    if (euq_imix_batch_quant_dequant(w_e, sh->N, sh->K, rms_e, &sh->sub_opts, out_e, sc_e, re) != 0) {
+      pthread_mutex_lock(&sh->mu);
+      sh->any_err = 1;
+      pthread_mutex_unlock(&sh->mu);
+      break;
+    }
+  }
+  return NULL;
+}
+#endif
+
+int euq_imix_batch_quant_dequant_3d(const float* W_f32, uint64_t E, uint64_t N, uint64_t K,
+                                    const float* act_rms, const EuqBatchOpts* opts_in,
+                                    float* W_dq_out, float* out_chan_scale,
+                                    EuqBatchResult* out_res) {
+  if (!W_f32 || !W_dq_out || E == 0ull || N == 0ull || K == 0ull) return -1;
+
+  EuqBatchOpts sub_opts;
+  if (opts_in) sub_opts = *opts_in;
+  else euq_batch_opts_default(EUQ_BATCH_EUQ_NVFP4_PLUS, &sub_opts);
+  if (sub_opts.codec < EUQ_BATCH_NVFP4_RTN || sub_opts.codec > EUQ_BATCH_EUQ_IMIX_Q25H) return -1;
+
+  int nt_eff = batch_resolve_threads(sub_opts.n_threads);
+  uint64_t K_pad = euq_batch_padded_k(sub_opts.codec, sub_opts.hadamard_blk, K);
+  uint64_t out_cols = sub_opts.return_rotated ? K_pad : K;
+  sub_opts.n_threads = 1;
+
+  if (E == 1ull || nt_eff <= 1) {
+    for (uint64_t e = 0ull; e < E; e++) {
+      const float* w_e   = W_f32 + (size_t)e * (size_t)(N * K);
+      const float* rms_e = act_rms ? (act_rms + (size_t)e * (size_t)K) : NULL;
+      float*       out_e = W_dq_out + (size_t)e * (size_t)(N * out_cols);
+      float*       sc_e  = out_chan_scale ? (out_chan_scale + (size_t)e * (size_t)out_cols) : NULL;
+      EuqBatchResult* re = out_res ? (&out_res[e]) : NULL;
+      if (euq_imix_batch_quant_dequant(w_e, N, K, rms_e, &sub_opts, out_e, sc_e, re) != 0) return -1;
+    }
+    return 0;
+  }
+
+  int any_err = 0;
+#ifdef _OPENMP
+  int n_use = (nt_eff > (int)E) ? (int)E : nt_eff;
+  #pragma omp parallel for schedule(dynamic, 1) num_threads(n_use) reduction(|:any_err)
+  for (int64_t ei = 0; ei < (int64_t)E; ei++) {
+    uint64_t e = (uint64_t)ei;
+    const float* w_e   = W_f32 + (size_t)e * (size_t)(N * K);
+    const float* rms_e = act_rms ? (act_rms + (size_t)e * (size_t)K) : NULL;
+    float*       out_e = W_dq_out + (size_t)e * (size_t)(N * out_cols);
+    float*       sc_e  = out_chan_scale ? (out_chan_scale + (size_t)e * (size_t)out_cols) : NULL;
+    EuqBatchResult* re = out_res ? (&out_res[e]) : NULL;
+    if (euq_imix_batch_quant_dequant(w_e, N, K, rms_e, &sub_opts, out_e, sc_e, re) != 0) {
+      any_err = 1;
+    }
+  }
+#elif !defined(_WIN32)
+  int n_use = (nt_eff > (int)E) ? (int)E : nt_eff;
+  Batch3DShared sh;
+  memset(&sh, 0, sizeof sh);
+  sh.W_f32          = W_f32;
+  sh.act_rms        = act_rms;
+  sh.sub_opts       = sub_opts;
+  sh.W_dq_out       = W_dq_out;
+  sh.out_chan_scale = out_chan_scale;
+  sh.out_res        = out_res;
+  sh.E              = E;
+  sh.N              = N;
+  sh.K              = K;
+  sh.out_cols       = out_cols;
+  if (pthread_mutex_init(&sh.mu, NULL) != 0) return -1;
+  pthread_t tids[256];
+  int created[256];
+  for (int ti = 0; ti < n_use; ti++) {
+    created[ti] = 0;
+    if (pthread_create(&tids[ti], NULL, batch_3d_worker, &sh) == 0) {
+      created[ti] = 1;
+    }
+  }
+  batch_3d_worker(&sh);
+  for (int ti = 0; ti < n_use; ti++) {
+    if (created[ti]) (void)pthread_join(tids[ti], NULL);
+  }
+  any_err = sh.any_err;
+  pthread_mutex_destroy(&sh.mu);
+#else
+  for (uint64_t e = 0ull; e < E; e++) {
+    const float* w_e   = W_f32 + (size_t)e * (size_t)(N * K);
+    const float* rms_e = act_rms ? (act_rms + (size_t)e * (size_t)K) : NULL;
+    float*       out_e = W_dq_out + (size_t)e * (size_t)(N * out_cols);
+    float*       sc_e  = out_chan_scale ? (out_chan_scale + (size_t)e * (size_t)out_cols) : NULL;
+    EuqBatchResult* re = out_res ? (&out_res[e]) : NULL;
+    if (euq_imix_batch_quant_dequant(w_e, N, K, rms_e, &sub_opts, out_e, sc_e, re) != 0) {
+      any_err = 1;
+      break;
+    }
+  }
+#endif
+  return any_err ? -1 : 0;
+}
+
+// ---- Opaque `.eukc v1` LLM Cartridge Writer (FFI-Friendly C11 ABI) ----------
+
+struct EuqLlmEukcWriter {
+  euq_writer_t wr;
+  uint8_t**    blobs;
+  size_t       n_blobs;
+  size_t       cap_blobs;
+};
+
+EuqLlmEukcWriter* euq_llm_eukc_begin(const char* model_name, const char* recipe_name,
+                                     uint64_t source_bytes, const char* meta_json) {
+  EuqLlmEukcWriter* w = (EuqLlmEukcWriter*)calloc(1u, sizeof *w);
+  if (!w) return NULL;
+  euq_writer_init(&w->wr, EUQ_DOMAIN_LLM,
+                  model_name ? model_name : "euq-model",
+                  recipe_name ? recipe_name : "euq-v2",
+                  source_bytes);
+  if (meta_json && *meta_json) {
+    euq_writer_set_meta(&w->wr, meta_json);
+  }
+  return w;
+}
+
+int euq_llm_eukc_add_tensor(EuqLlmEukcWriter* w, const char* name, uint64_t N, uint64_t K,
+                            const EuqLlmSpec* spec, const uint8_t* packed_buf, size_t packed_bytes,
+                            float sqnr_db, float cosine_sim, float rms_rel_err, float effective_bpw) {
+  if (!w || !name || !spec || !packed_buf || packed_bytes == 0u) return -1;
+  EuqLlmLayout lay;
+  memset(&lay, 0, sizeof lay);
+  if (euq_llm_mat_layout(spec, N, K, &lay) != 0) return -1;
+  if ((uint64_t)packed_bytes < lay.total_bytes || lay.n_planes == 0u || lay.n_planes > EUQ_MAX_PLANES) {
+    return -1;
+  }
+
+  if (w->n_blobs == w->cap_blobs) {
+    size_t ncap = w->cap_blobs ? (w->cap_blobs * 2u) : 64u;
+    uint8_t** nb = (uint8_t**)realloc(w->blobs, ncap * sizeof(uint8_t*));
+    if (!nb) return -1;
+    w->blobs = nb;
+    w->cap_blobs = ncap;
+  }
+  uint8_t* copy = (uint8_t*)malloc((size_t)lay.total_bytes);
+  if (!copy) return -1;
+  memcpy(copy, packed_buf, (size_t)lay.total_bytes);
+
+  euq_tensor_desc_t d;
+  memset(&d, 0, sizeof d);
+  snprintf(d.name, sizeof d.name, "%s", name);
+  d.ndim                  = 2u;
+  d.shape[0]              = N;
+  d.shape[1]              = K;
+  d.shape[2]              = 1u;
+  d.shape[3]              = 1u;
+  d.fmt                   = spec->fmt;
+  d.flags                 = spec->flags;
+  d.group_size            = spec->group_size;
+  d.hadamard_blk          = spec->hadamard_blk;
+  d.rht_seed              = spec->rht_seed;
+  d.aux_param0            = spec->codebook_id;
+  d.quality.sqnr_db       = sqnr_db;
+  d.quality.cosine_sim    = cosine_sim;
+  d.quality.rms_rel_err   = rms_rel_err;
+  d.quality.effective_bpw = (effective_bpw > 0.0f) ? effective_bpw : (float)lay.effective_bpw;
+  d.quality.quality_flags = EUQ_QFLAG_MEASURED | EUQ_QFLAG_VERIFIED_GATE;
+
+  const void* planes[EUQ_MAX_PLANES] = {0};
+  uint64_t    psizes[EUQ_MAX_PLANES] = {0};
+  for (uint32_t p = 0u; p < lay.n_planes; p++) {
+    planes[p] = copy + lay.plane_off[p];
+    psizes[p] = lay.plane_bytes[p];
+  }
+  if (euq_writer_add_tensor(&w->wr, &d, planes, psizes) != 0) {
+    free(copy);
+    return -1;
+  }
+  w->blobs[w->n_blobs++] = copy;
+  return 0;
+}
+
+int euq_llm_eukc_finalize(EuqLlmEukcWriter* w, const char* out_path,
+                          float avg_bpw, float mean_sqnr_db, float min_sqnr_db,
+                          float mean_cosine, float min_cosine,
+                          char* err, size_t err_cap) {
+  if (!w || !out_path) return -1;
+  euq_cartridge_quality_t cq;
+  memset(&cq, 0, sizeof cq);
+  cq.verdict_class      = EUQ_VERDICT_TOLERANCE_PASS;
+  cq.metric_mask        = EUQ_METRIC_WEIGHT_STATS;
+  cq.mean_sqnr_db       = mean_sqnr_db;
+  cq.min_sqnr_db        = min_sqnr_db;
+  cq.mean_cosine        = mean_cosine;
+  cq.min_cosine         = min_cosine;
+  cq.avg_effective_bpw  = avg_bpw;
+  cq.min_accept_sqnr_db = 10.0f;
+  cq.min_accept_cosine  = 0.95f;
+  return euq_writer_finalize(&w->wr, out_path, &cq, err, err_cap);
+}
+
+void euq_llm_eukc_free(EuqLlmEukcWriter* w) {
+  if (!w) return;
+  euq_writer_free(&w->wr);
+  for (size_t i = 0u; i < w->n_blobs; i++) free(w->blobs[i]);
+  free(w->blobs);
+  free(w);
 }
