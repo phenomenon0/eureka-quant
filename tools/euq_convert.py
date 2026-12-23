@@ -39,9 +39,11 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import gc
+import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -623,28 +625,41 @@ def dequant_nvfp4_from_disk_tensors(
     return recon[:, :k_orig]
 
 
-def load_all_safetensors_from_dir(out_dir: str) -> dict[str, torch.Tensor]:
-    """Reloads EVERY safetensors shard on disk in `out_dir` (single or sharded)."""
+def tensor_sha256(t: torch.Tensor) -> str:
+    """Exact raw-byte SHA-256 digest of any torch tensor (incl. bfloat16/float8_e4m3fn)."""
+    raw = t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def iter_safetensors_shards(out_dir: str):
+    """Yields (shard_filename, state_dict) one shard at a time for O(1)-RAM verification."""
     idx_path = os.path.join(out_dir, "model.safetensors.index.json")
     single_path = os.path.join(out_dir, "model.safetensors")
-    loaded: dict[str, torch.Tensor] = {}
     if os.path.isfile(idx_path):
         with open(idx_path, "r", encoding="utf-8") as f:
             idx = json.load(f)
-        shard_files = sorted(set(idx["weight_map"].values()))
+        expected_map = dict(idx["weight_map"])
+        shard_files = sorted(set(expected_map.values()))
+        seen: set[str] = set()
         for sf in shard_files:
             sd = st_load_file(os.path.join(out_dir, sf), device="cpu")
-            loaded.update(sd)
-        expected_map = set(idx["weight_map"].keys())
-        if expected_map != set(loaded.keys()):
-            missing = sorted(expected_map - set(loaded.keys()))
-            extra = sorted(set(loaded.keys()) - expected_map)
-            raise RuntimeError(f"Index-vs-shard key mismatch: missing={missing[:8]}, extra={extra[:8]}")
+            for k in sd:
+                if expected_map.get(k) != sf:
+                    raise RuntimeError(f"Index-vs-shard mismatch: key {k} in {sf}, index expects {expected_map.get(k)}")
+            seen.update(sd.keys())
+            yield sf, sd
+            del sd
+            gc.collect()
+        if seen != set(expected_map.keys()):
+            missing = sorted(set(expected_map.keys()) - seen)
+            raise RuntimeError(f"Index keys missing from shards: {missing[:8]}")
     elif os.path.isfile(single_path):
-        loaded = st_load_file(single_path, device="cpu")
+        sd = st_load_file(single_path, device="cpu")
+        yield "model.safetensors", sd
+        del sd
+        gc.collect()
     else:
         raise RuntimeError(f"No model.safetensors or model.safetensors.index.json found in {out_dir}")
-    return loaded
 
 
 def collect_imatrix_from_text(
@@ -825,22 +840,51 @@ def copy_auxiliary_hf_files(model_src: str, model: nn.Module, out_dir: str) -> l
     return copied
 
 
+def _shard_group_key(tensor_name: str) -> str:
+    """Keeps companion NVFP4 tensors (packed/scale/global_scale/input_global_scale/chan_scale)
+    co-located in the exact same safetensors shard for O(1)-RAM shard-by-shard verify."""
+    for sfx in (
+        ".weight_packed", ".weight_scale", ".weight_global_scale",
+        ".input_global_scale", ".euq_chan_scale",
+    ):
+        if tensor_name.endswith(sfx):
+            return tensor_name[: -len(sfx)]
+    m = re.sub(r"_(?:packed|scale|global_scale|input_global_scale|euq_chan_scale)$", "", tensor_name)
+    return m
+
+
 def save_sharded_safetensors(tensors: dict[str, torch.Tensor], out_dir: str, max_shard_bytes: int = 4 << 30):
-    """Writes tensors into 1 or more safetensors shards + standard HF index JSON."""
+    """Writes tensors into 1 or more safetensors shards (keeping companion scales
+    co-located with their packed weights) + standard HF index JSON."""
+    grouped: list[list[tuple[str, torch.Tensor]]] = []
+    grp_idx: dict[str, int] = {}
+    for k, v in tensors.items():
+        gk = _shard_group_key(k)
+        if gk not in grp_idx:
+            grp_idx[gk] = len(grouped)
+            grouped.append([])
+        grouped[grp_idx[gk]].append((k, v))
+
     shards: list[dict[str, torch.Tensor]] = []
     cur: dict[str, torch.Tensor] = {}
     cur_bytes = 0
     total_bytes = 0
-    for k, v in tensors.items():
-        v_cpu = v.detach().cpu().contiguous()
-        nb = v_cpu.numel() * v_cpu.element_size()
-        total_bytes += nb
-        if cur and cur_bytes + nb > max_shard_bytes:
+    for items in grouped:
+        g_bytes = 0
+        cpu_items = []
+        for k, v in items:
+            v_cpu = v.detach().cpu().contiguous()
+            nb = v_cpu.numel() * v_cpu.element_size()
+            g_bytes += nb
+            cpu_items.append((k, v_cpu))
+        total_bytes += g_bytes
+        if cur and cur_bytes + g_bytes > max_shard_bytes:
             shards.append(cur)
             cur = {}
             cur_bytes = 0
-        cur[k] = v_cpu
-        cur_bytes += nb
+        for k, v_cpu in cpu_items:
+            cur[k] = v_cpu
+        cur_bytes += g_bytes
     if cur:
         shards.append(cur)
 
@@ -1105,15 +1149,25 @@ def main():
         folded_group_records: list[dict] = []
         shared_gs_groups: list[list[str]] = []
 
-        # References retained ONLY when --verify is requested (for fail-closed disk-reload proof)
-        dq_refs_lin: dict[str, tuple[np.ndarray, int]] = {}
-        dq_refs_exp: dict[str, tuple[list[np.ndarray], int]] = {}
+        # O(1)-RAM verification digests (32B SHA-256 per tensor instead of gigabytes of FP32 arrays!)
+        expected_tensor_sha256: dict[str, str] = {}
+        expected_lin_recon: dict[str, tuple[int, str]] = {}
+        expected_exp_recon: dict[str, tuple[int, int, list[str]]] = {}
+        inline_verify_max_err = 0.0
         expected_export_keys: set[str] = set()
         export_tensors: dict[str, torch.Tensor] = {}
+
+        def _record_export(k: str, t: torch.Tensor):
+            export_tensors[k] = t
+            expected_export_keys.add(k)
+            if args.verify:
+                expected_tensor_sha256[k] = tensor_sha256(t)
 
         # Step 1: Process fusion groups FIRST (so RMSNorm folding updates norm weights BEFORE exempt copy!)
         for grp in groups:
             w_by_m = {m: lin_by_name[m].weight.detach().to(device="cpu", dtype=torch.float32).numpy() for m in grp.member_names}
+            for m in grp.member_names:
+                lin_by_name[m]._parameters["weight"] = None
             grp_rms = rms_map.get(grp.member_names[0])
             s_j, grp_alpha, shared_gs, w_scaled = euq_graph.compute_stock_group_plan(
                 w_by_m, grp_rms, grp, euq.batch_quant_dequant,
@@ -1129,7 +1183,6 @@ def main():
                 })
 
             shared_gs_groups.append(list(grp.member_names))
-            # Shared calibrated input_global_scale across all members of the fusion group (for --w4a4)
             grp_in_gscale = None
             if args.w4a4:
                 am_grp = 0.0
@@ -1152,18 +1205,24 @@ def main():
                     cd_iters=0, alpha_override=0.0, u_ridge=0.05,
                     global_scale_override=shared_gs, keep_dq_ref=True,
                 )
-                export_tensors[f"{m}.weight_packed"] = torch.from_numpy(res["qs"]).to(torch.uint8)
-                export_tensors[f"{m}.weight_scale"] = torch.from_numpy(res["scales_u8"]).view(torch.float8_e4m3fn)
-                export_tensors[f"{m}.weight_global_scale"] = torch.from_numpy(res["weight_global_scale"]).to(torch.float32)
-                expected_export_keys.update({f"{m}.weight_packed", f"{m}.weight_scale", f"{m}.weight_global_scale"})
+                t_pk = torch.from_numpy(res["qs"]).to(torch.uint8)
+                t_sc = torch.from_numpy(res["scales_u8"]).view(torch.float8_e4m3fn)
+                t_gs = torch.from_numpy(res["weight_global_scale"]).to(torch.float32)
+                _record_export(f"{m}.weight_packed", t_pk)
+                _record_export(f"{m}.weight_scale", t_sc)
+                _record_export(f"{m}.weight_global_scale", t_gs)
                 if args.w4a4 and grp_in_gscale is not None:
-                    export_tensors[f"{m}.input_global_scale"] = grp_in_gscale.clone()
-                    expected_export_keys.add(f"{m}.input_global_scale")
+                    _record_export(f"{m}.input_global_scale", grp_in_gscale.clone())
                 dq_m = res["dq_ref"]
                 if args.verify:
-                    dq_refs_lin[m] = (dq_m, res["k"])
+                    recon_m = dequant_nvfp4_from_disk_tensors(euq, t_pk, t_sc, t_gs, res["k"], hblk=0)
+                    err_m = float(np.max(np.abs(recon_m - dq_m)))
+                    inline_verify_max_err = max(inline_verify_max_err, err_m)
+                    if err_m > 1e-4:
+                        raise RuntimeError(f"NVFP4 round-trip mismatch on {m}: max_abs_err={err_m:.3e}")
+                    expected_lin_recon[m] = (res["k"], hashlib.sha256(recon_m.tobytes()).hexdigest())
+                    del recon_m
 
-                # Accumulate exact unfolded global energy-ratio SQNR
                 w_orig64 = w_orig.astype(np.float64)
                 w_hat_eff = (dq_m / s_j[None, :]) if did_fold else dq_m
                 diff_u = w_orig64 - w_hat_eff.astype(np.float64)
@@ -1178,20 +1237,22 @@ def main():
                     w_err_tot += float(np.sum(diff_u ** 2))
                 tot_bits += w_orig.size * res["effective_bpw"]
                 n_mats += 1
+                del dq_m, res
+            del w_by_m, w_scaled
 
         # Step 2: Copy ALL exempt parameters (including any freshly folded RMSNorm weights!)
         exempt_keys: set[str] = set()
         for pname, param in model.named_parameters():
             if pname not in quant_param_names:
-                export_tensors[pname] = param.detach().cpu().clone()
-                expected_export_keys.add(pname)
+                _record_export(pname, param.detach().cpu().clone())
                 exempt_keys.add(pname)
 
-        # Step 3: Quantize remaining non-grouped nn.Linear modules
+        # Step 3: Quantize remaining non-grouped nn.Linear modules (freeing BF16 weight immediately)
         for name, mod in linears:
             if name in grouped_names:
                 continue
             w_f32 = mod.weight.detach().to(device="cpu", dtype=torch.float32).numpy()
+            mod._parameters["weight"] = None
             rms = rms_map.get(name)
             alpha_ovr = 0.0 if is_stock else -1.0
             cd_it = 0 if (is_stock or rms is None) else 2
@@ -1200,21 +1261,31 @@ def main():
                 cd_iters=cd_it, alpha_override=alpha_ovr, u_ridge=0.05,
                 global_scale_override=0.0, keep_dq_ref=bool(args.verify),
             )
-            export_tensors[f"{name}.weight_packed"] = torch.from_numpy(res["qs"]).to(torch.uint8)
-            export_tensors[f"{name}.weight_scale"] = torch.from_numpy(res["scales_u8"]).view(torch.float8_e4m3fn)
-            export_tensors[f"{name}.weight_global_scale"] = torch.from_numpy(res["weight_global_scale"]).to(torch.float32)
-            expected_export_keys.update({f"{name}.weight_packed", f"{name}.weight_scale", f"{name}.weight_global_scale"})
+            t_pk = torch.from_numpy(res["qs"]).to(torch.uint8)
+            t_sc = torch.from_numpy(res["scales_u8"]).view(torch.float8_e4m3fn)
+            t_gs = torch.from_numpy(res["weight_global_scale"]).to(torch.float32)
+            _record_export(f"{name}.weight_packed", t_pk)
+            _record_export(f"{name}.weight_scale", t_sc)
+            _record_export(f"{name}.weight_global_scale", t_gs)
             if args.w4a4:
                 cm = camax_map.get(name)
                 am = float(np.max(cm)) if cm is not None else 0.0
                 gs_in_mul = (am / (6.0 * 448.0)) if am > 1e-30 else 1.0
-                export_tensors[f"{name}.input_global_scale"] = torch.tensor([1.0 / gs_in_mul], dtype=torch.float32)
-                expected_export_keys.add(f"{name}.input_global_scale")
+                _record_export(f"{name}.input_global_scale", torch.tensor([1.0 / gs_in_mul], dtype=torch.float32))
+            t_cs = None
             if hblk > 0:
-                export_tensors[f"{name}.euq_chan_scale"] = torch.from_numpy(res["chan_scale"]).to(torch.float32)
-                expected_export_keys.add(f"{name}.euq_chan_scale")
+                t_cs = torch.from_numpy(res["chan_scale"]).to(torch.float32)
+                _record_export(f"{name}.euq_chan_scale", t_cs)
             if args.verify and res["dq_ref"] is not None:
-                dq_refs_lin[name] = (res["dq_ref"], res["k"])
+                recon = dequant_nvfp4_from_disk_tensors(
+                    euq, t_pk, t_sc, t_gs, res["k"], hblk=hblk, t_chan_scale=t_cs
+                )
+                err = float(np.max(np.abs(recon - res["dq_ref"])))
+                inline_verify_max_err = max(inline_verify_max_err, err)
+                if err > 1e-4:
+                    raise RuntimeError(f"NVFP4 round-trip mismatch on {name}: max_abs_err={err:.3e}")
+                expected_lin_recon[name] = (res["k"], hashlib.sha256(recon.tobytes()).hexdigest())
+                del recon
 
             tot_bits += w_f32.size * res["effective_bpw"]
             u_sig_tot += res["u_sig"]
@@ -1222,27 +1293,45 @@ def main():
             w_sig_tot += res["w_sig"]
             w_err_tot += res["w_err"]
             n_mats += 1
+            del w_f32, res
 
-        # Step 4: Quantize fused 3D MoE experts in parallel across all E experts
+        # Step 4: Quantize fused 3D MoE experts in parallel (inline O(1)-RAM verify per expert!)
         for name, mod in fused_experts:
             n_exp = int(mod.num_experts)
             alpha_ovr = 0.0 if is_stock else -1.0
             for proj_attr in ("gate_up_proj", "down_proj"):
                 w3 = getattr(mod, proj_attr).detach().to(device="cpu", dtype=torch.float32).numpy()
+                mod._parameters[proj_attr] = None
 
                 def _pack_exp_nv(e_idx: int):
                     rms = rms_map.get(f"{name}.{proj_attr}.{e_idx}")
                     cd_it = 0 if (is_stock or rms is None) else 2
-                    return euq.pack_nvfp4(
+                    r = euq.pack_nvfp4(
                         w3[e_idx], rms, hadamard_blk=hblk, w4a4_mode=1 if args.w4a4 else 0,
                         cd_iters=cd_it, alpha_override=alpha_ovr, u_ridge=0.05,
                         global_scale_override=0.0, keep_dq_ref=bool(args.verify),
                     )
+                    e_err = 0.0
+                    e_sha = ""
+                    if args.verify and r["dq_ref"] is not None:
+                        tp = torch.from_numpy(r["qs"]).to(torch.uint8)
+                        ts = torch.from_numpy(r["scales_u8"]).view(torch.float8_e4m3fn)
+                        tg = torch.from_numpy(r["weight_global_scale"]).to(torch.float32)
+                        tc = torch.from_numpy(r["chan_scale"]).to(torch.float32) if hblk > 0 else None
+                        rec = dequant_nvfp4_from_disk_tensors(euq, tp, ts, tg, r["k"], hblk=hblk, t_chan_scale=tc)
+                        e_err = float(np.max(np.abs(rec - r["dq_ref"])))
+                        if e_err > 1e-4:
+                            raise RuntimeError(f"NVFP4 MoE round-trip mismatch on {name}.{proj_attr}[{e_idx}]: {e_err:.3e}")
+                        e_sha = hashlib.sha256(rec.tobytes()).hexdigest()
+                        r["dq_ref"] = None
+                    r["verify_err"] = e_err
+                    r["recon_sha256"] = e_sha
+                    return r
 
                 with ThreadPoolExecutor(max_workers=min(n_workers, n_exp)) as pool:
                     exp_results = list(pool.map(_pack_exp_nv, range(n_exp)))
 
-                qs_list, sc_list, gs_list, cs_list, in_gs_list, dq_list = [], [], [], [], [], []
+                qs_list, sc_list, gs_list, cs_list, in_gs_list, sha_list = [], [], [], [], [], []
                 for e, res in enumerate(exp_results):
                     qs_list.append(res["qs"])
                     sc_list.append(res["scales_u8"])
@@ -1254,8 +1343,9 @@ def main():
                         am = float(np.max(cm)) if cm is not None else 0.0
                         gs_in_mul = (am / (6.0 * 448.0)) if am > 1e-30 else 1.0
                         in_gs_list.append(1.0 / gs_in_mul)
-                    if args.verify and res["dq_ref"] is not None:
-                        dq_list.append(res["dq_ref"])
+                    if args.verify:
+                        inline_verify_max_err = max(inline_verify_max_err, res["verify_err"])
+                        sha_list.append(res["recon_sha256"])
                     tot_bits += w3[e].size * res["effective_bpw"]
                     u_sig_tot += res["u_sig"]
                     u_err_tot += res["u_err"]
@@ -1264,18 +1354,20 @@ def main():
                     n_mats += 1
 
                 base_k = f"{name}.{proj_attr}"
-                export_tensors[f"{base_k}_packed"] = torch.from_numpy(np.stack(qs_list, axis=0)).to(torch.uint8)
-                export_tensors[f"{base_k}_scale"] = torch.from_numpy(np.stack(sc_list, axis=0)).view(torch.float8_e4m3fn)
-                export_tensors[f"{base_k}_global_scale"] = torch.tensor(gs_list, dtype=torch.float32)
-                expected_export_keys.update({f"{base_k}_packed", f"{base_k}_scale", f"{base_k}_global_scale"})
+                _record_export(f"{base_k}_packed", torch.from_numpy(np.stack(qs_list, axis=0)).to(torch.uint8))
+                _record_export(f"{base_k}_scale", torch.from_numpy(np.stack(sc_list, axis=0)).view(torch.float8_e4m3fn))
+                _record_export(f"{base_k}_global_scale", torch.tensor(gs_list, dtype=torch.float32))
                 if args.w4a4:
-                    export_tensors[f"{base_k}_input_global_scale"] = torch.tensor(in_gs_list, dtype=torch.float32)
-                    expected_export_keys.add(f"{base_k}_input_global_scale")
+                    _record_export(f"{base_k}_input_global_scale", torch.tensor(in_gs_list, dtype=torch.float32))
                 if hblk > 0:
-                    export_tensors[f"{base_k}_euq_chan_scale"] = torch.from_numpy(np.stack(cs_list, axis=0)).to(torch.float32)
-                    expected_export_keys.add(f"{base_k}_euq_chan_scale")
+                    _record_export(f"{base_k}_euq_chan_scale", torch.from_numpy(np.stack(cs_list, axis=0)).to(torch.float32))
                 if args.verify:
-                    dq_refs_exp[base_k] = (dq_list, w3.shape[-1])
+                    expected_exp_recon[base_k] = (n_exp, int(w3.shape[-1]), sha_list)
+                del w3, exp_results, qs_list, sc_list, gs_list, cs_list, in_gs_list
+
+        # Release BF16 model skeleton BEFORE writing shards & disk verification (cuts peak RAM!)
+        del model, lin_by_name, linears, fused_experts
+        gc.collect()
 
         shard_files, _ = save_sharded_safetensors(export_tensors, out_dir)
         artifacts.extend(shard_files)
@@ -1336,63 +1428,68 @@ def main():
             },
         }
 
-        # Fail-closed disk-reload verification of EVERY shard, tensor, expert, fusion scale & schema!
+        # Fail-closed O(1)-RAM shard-by-shard disk-reload verification of EVERY tensor,
+        # EVERY expert, EVERY fusion-group global scale, AND compressed-tensors schema!
+        del export_tensors
+        gc.collect()
         if args.verify:
-            del export_tensors
-            reloaded = load_all_safetensors_from_dir(out_dir)
-            missing_keys = sorted(expected_export_keys - set(reloaded.keys()))
+            seen_keys: set[str] = set()
+            seen_gscales: dict[str, float] = {}
+            v_count = 0
+
+            for _sf, sd in iter_safetensors_shards(out_dir):
+                for k, t in sd.items():
+                    seen_keys.add(k)
+                    exp_h = expected_tensor_sha256.get(k)
+                    if exp_h is not None and tensor_sha256(t) != exp_h:
+                        raise RuntimeError(f"Disk-reload SHA-256 mismatch on serialized tensor '{k}'")
+                    if k.endswith(".weight_global_scale"):
+                        seen_gscales[k[: -len(".weight_global_scale")]] = float(t.reshape(-1)[0].item())
+
+                # Independently dequantize EVERY quantized linear in this shard from disk & check SHA-256!
+                for k in list(sd.keys()):
+                    if k.endswith(".weight_packed"):
+                        name = k[: -len(".weight_packed")]
+                        k_orig, exp_recon_sha = expected_lin_recon[name]
+                        cs_t = sd.get(f"{name}.euq_chan_scale") if hblk > 0 else None
+                        recon = dequant_nvfp4_from_disk_tensors(
+                            euq,
+                            sd[f"{name}.weight_packed"],
+                            sd[f"{name}.weight_scale"],
+                            sd[f"{name}.weight_global_scale"],
+                            k_orig,
+                            hblk=hblk,
+                            t_chan_scale=cs_t,
+                        )
+                        if hashlib.sha256(recon.tobytes()).hexdigest() != exp_recon_sha:
+                            raise RuntimeError(f"Disk-reload NVFP4 dequant SHA-256 mismatch on {name}")
+                        v_count += 1
+                    elif k.endswith("_packed"):
+                        base_k = k[: -len("_packed")]
+                        if base_k in expected_exp_recon:
+                            n_exp, k_orig, sha_list = expected_exp_recon[base_k]
+                            pk_all = sd[f"{base_k}_packed"]
+                            sc_all = sd[f"{base_k}_scale"]
+                            gs_all = sd[f"{base_k}_global_scale"]
+                            cs_all = sd.get(f"{base_k}_euq_chan_scale") if hblk > 0 else None
+                            for e in range(n_exp):
+                                recon = dequant_nvfp4_from_disk_tensors(
+                                    euq, pk_all[e], sc_all[e], gs_all[e : e + 1], k_orig,
+                                    hblk=hblk, t_chan_scale=(cs_all[e] if cs_all is not None else None),
+                                )
+                                if hashlib.sha256(recon.tobytes()).hexdigest() != sha_list[e]:
+                                    raise RuntimeError(f"Disk-reload NVFP4 MoE dequant SHA-256 mismatch on {base_k}[{e}]")
+                                v_count += 1
+
+            missing_keys = sorted(expected_export_keys - seen_keys)
             if missing_keys:
                 raise RuntimeError(f"Disk-reload verification FAILED: {len(missing_keys)} missing keys (first 8: {missing_keys[:8]})")
 
-            v_max_err = 0.0
-            v_count = 0
-            # Verify 100% of nn.Linear tensors from disk (both unrotated and hadamard16!)
-            for name, _ in linears:
-                dq_ref, k_orig = dq_refs_lin[name]
-                cs_t = reloaded.get(f"{name}.euq_chan_scale") if hblk > 0 else None
-                recon = dequant_nvfp4_from_disk_tensors(
-                    euq,
-                    reloaded[f"{name}.weight_packed"],
-                    reloaded[f"{name}.weight_scale"],
-                    reloaded[f"{name}.weight_global_scale"],
-                    k_orig,
-                    hblk=hblk,
-                    t_chan_scale=cs_t,
-                )
-                err = float(np.max(np.abs(recon - dq_ref)))
-                v_max_err = max(v_max_err, err)
-                if err > 1e-4:
-                    raise RuntimeError(f"Disk-reload NVFP4 round-trip mismatch on {name}: max_abs_err={err:.3e}")
-                v_count += 1
-
-            # Verify 100% of fused 3D MoE experts from disk!
-            for name, mod in fused_experts:
-                n_exp = int(mod.num_experts)
-                for proj_attr in ("gate_up_proj", "down_proj"):
-                    base_k = f"{name}.{proj_attr}"
-                    dq_list, k_orig = dq_refs_exp[base_k]
-                    pk_all = reloaded[f"{base_k}_packed"]
-                    sc_all = reloaded[f"{base_k}_scale"]
-                    gs_all = reloaded[f"{base_k}_global_scale"]
-                    cs_all = reloaded.get(f"{base_k}_euq_chan_scale") if hblk > 0 else None
-                    for e in range(n_exp):
-                        recon = dequant_nvfp4_from_disk_tensors(
-                            euq, pk_all[e], sc_all[e], gs_all[e : e + 1], k_orig,
-                            hblk=hblk, t_chan_scale=(cs_all[e] if cs_all is not None else None),
-                        )
-                        err = float(np.max(np.abs(recon - dq_list[e])))
-                        v_max_err = max(v_max_err, err)
-                        if err > 1e-4:
-                            raise RuntimeError(f"Disk-reload NVFP4 MoE mismatch on {base_k}[{e}]: max_abs_err={err:.3e}")
-                        v_count += 1
-
-            # Verify bitwise-identical shared weight_global_scale across EVERY fusion group!
             for members in shared_gs_groups:
-                gs_vals = [float(reloaded[f"{m}.weight_global_scale"].item()) for m in members]
+                gs_vals = [seen_gscales[m] for m in members]
                 if len(set(gs_vals)) != 1:
                     raise RuntimeError(f"Fusion-group weight_global_scale mismatch across {members}: {gs_vals}")
 
-            # Verify schema with compressed_tensors if installed in environment
             ct_schema_ok = None
             try:
                 from compressed_tensors.quantization import QuantizationConfig as CtQuantConfig
@@ -1408,15 +1505,15 @@ def main():
                 "enabled": True,
                 "status": "PASS",
                 "reloaded_from_disk": True,
+                "o1_ram_streaming_verify": True,
                 "verified_tensors": v_count,
                 "expected_tensors": n_mats,
                 "verified_exempt_keys": len(exempt_keys),
                 "verified_fusion_groups": len(shared_gs_groups),
                 "missing_keys": [],
-                "max_abs_err": round(v_max_err, 7),
+                "max_abs_err": round(inline_verify_max_err, 7),
                 "compressed_tensors_schema_validated": ct_schema_ok,
             }
-            del reloaded, dq_refs_lin, dq_refs_exp
     else:
         # Experimental `.eukc v1` split-plane archive (`eukc-lm4` or `eukc-12gb` hybrid EUQ-4 + EUQ-3)
         eukc_path = os.path.join(out_dir, "model.eukc")
@@ -1508,9 +1605,11 @@ def main():
 
             for name, mod in linears:
                 w_f32 = mod.weight.detach().to(device="cpu", dtype=torch.float32).numpy()
+                mod._parameters["weight"] = None
                 rms = rms_map.get(name)
                 res = euq.pack_eukc_llm(w_f32, rms, is_q3h=False, cd_iters=2 if rms is not None else 0, u_ridge=0.05)
                 commit_eukc_result(name, w_f32.size, res, "EUQ-iMix-LM4")
+                del w_f32, res
 
             moe_is_q3h = (fmt == "eukc-12gb")
             moe_label = "EUQ-iMix-Q3H" if moe_is_q3h else "EUQ-iMix-LM4"
@@ -1519,6 +1618,7 @@ def main():
                 n_exp = int(mod.num_experts)
                 for proj_attr in ("gate_up_proj", "down_proj"):
                     w3 = getattr(mod, proj_attr).detach().to(device="cpu", dtype=torch.float32).numpy()
+                    mod._parameters[proj_attr] = None
 
                     def _pack_exp_eukc(e_idx: int):
                         tname = f"{name}.{proj_attr}.{e_idx}"
@@ -1531,6 +1631,7 @@ def main():
                         exp_results = list(pool.map(_pack_exp_eukc, range(n_exp)))
                     for e, res in enumerate(exp_results):
                         commit_eukc_result(f"{name}.{proj_attr}.{e}", w3[e].size, res, moe_label)
+                    del w3, exp_results
 
             err_buf = ctypes.create_string_buffer(256)
             rc_fin = euq.lib.euq_llm_eukc_finalize(
