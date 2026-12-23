@@ -19,9 +19,10 @@ else
   ASAN_ENV := ASAN_OPTIONS=detect_leaks=1
 endif
 
-CORE_SRCS := src/euq_llm.c src/euq_dit.c src/euq_mm.c
+CORE_SRCS := src/euq_llm.c src/euq_dit.c src/euq_mm.c src/euq_imix.c src/euq_planner.c
 CLI_SRCS := src/euq_cli.c $(CORE_SRCS)
-REPACK_SRCS := src/euq_inkling_repack.c src/euq_llm.c src/vendor/clef3/json.c
+REPACK_SRCS := src/euq_inkling_repack.c src/euq_llm.c src/euq_imix.c src/vendor/clef3/json.c
+IMIX_TEST_SRCS := tests/test_euq_imix.c src/euq_imix.c src/euq_planner.c src/euq_llm.c src/vendor/clef3/json.c
 
 .PHONY: all build check-out test-c test-gcc test-asan test-metal test-lean verify clean
 
@@ -42,13 +43,15 @@ build: check-out
 	$(CC) $(CFLAGS_COMMON) -O2 $(REPACK_SRCS) $(LDFLAGS_COMMON) -o "$(OUT)/euq-inkling-repack"
 
 test-c: check-out
-	@mkdir -p "$(OUT)/bin" "$(OUT)/tmp_llm" "$(OUT)/tmp_mm"
+	@mkdir -p "$(OUT)/bin" "$(OUT)/tmp_llm" "$(OUT)/tmp_mm" "$(OUT)/tmp_imix"
 	$(CC) $(CFLAGS_COMMON) -O2 tests/test_euq_llm.c src/euq_llm.c $(LDFLAGS_COMMON) -o "$(OUT)/bin/test_euq_llm"
+	$(CC) $(CFLAGS_COMMON) -O2 $(IMIX_TEST_SRCS) $(LDFLAGS_COMMON) -o "$(OUT)/bin/test_euq_imix"
 	$(CC) $(CFLAGS_COMMON) -O2 tests/euq_dit_test.c src/euq_dit.c $(LDFLAGS_COMMON) -o "$(OUT)/bin/euq_dit_test"
 	$(CC) $(CFLAGS_COMMON) -O2 tests/euq_mm_test.c src/euq_mm.c $(LDFLAGS_COMMON) -o "$(OUT)/bin/euq_mm_test"
 	$(CC) $(CFLAGS_COMMON) -O2 $(CLI_SRCS) $(LDFLAGS_COMMON) -o "$(OUT)/bin/euq-cli"
 	$(CC) $(CFLAGS_COMMON) -O2 $(REPACK_SRCS) $(LDFLAGS_COMMON) -o "$(OUT)/bin/euq-inkling-repack"
 	"$(OUT)/bin/test_euq_llm" --dir "$(OUT)/tmp_llm"
+	"$(OUT)/bin/test_euq_imix" --dir "$(OUT)/tmp_imix"
 	"$(OUT)/bin/euq_dit_test"
 	"$(OUT)/bin/euq_mm_test" --dir "$(OUT)/tmp_mm"
 	"$(OUT)/bin/euq-cli" plan inkling --tier balanced --json | grep -q '"ok":true.*"Inkling-2-Mini'
@@ -62,9 +65,11 @@ test-gcc:
 	$(MAKE) CC="$(GCC)" OUT="$(OUT)/gcc" test-c
 
 test-asan: check-out
-	@mkdir -p "$(OUT)/asan/bin" "$(OUT)/asan/tmp_llm" "$(OUT)/asan/tmp_mm"
+	@mkdir -p "$(OUT)/asan/bin" "$(OUT)/asan/tmp_llm" "$(OUT)/asan/tmp_mm" "$(OUT)/asan/tmp_imix"
 	$(CLANG) $(CFLAGS_COMMON) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
 	  tests/test_euq_llm.c src/euq_llm.c $(LDFLAGS_COMMON) -o "$(OUT)/asan/bin/test_euq_llm"
+	$(CLANG) $(CFLAGS_COMMON) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+	  $(IMIX_TEST_SRCS) $(LDFLAGS_COMMON) -o "$(OUT)/asan/bin/test_euq_imix"
 	$(CLANG) $(CFLAGS_COMMON) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
 	  tests/euq_dit_test.c src/euq_dit.c $(LDFLAGS_COMMON) -o "$(OUT)/asan/bin/euq_dit_test"
 	$(CLANG) $(CFLAGS_COMMON) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -74,6 +79,7 @@ test-asan: check-out
 	$(CLANG) $(CFLAGS_COMMON) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
 	  $(REPACK_SRCS) $(LDFLAGS_COMMON) -o "$(OUT)/asan/bin/euq-inkling-repack"
 	$(ASAN_ENV) "$(OUT)/asan/bin/test_euq_llm" --dir "$(OUT)/asan/tmp_llm"
+	$(ASAN_ENV) "$(OUT)/asan/bin/test_euq_imix" --dir "$(OUT)/asan/tmp_imix"
 	$(ASAN_ENV) "$(OUT)/asan/bin/euq_dit_test"
 	$(ASAN_ENV) "$(OUT)/asan/bin/euq_mm_test" --dir "$(OUT)/asan/tmp_mm"
 	$(ASAN_ENV) "$(OUT)/asan/bin/euq-cli" plan inkling --tier balanced --json | grep -q '"ok":true.*"Inkling-2-Mini'

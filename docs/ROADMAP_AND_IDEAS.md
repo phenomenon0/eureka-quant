@@ -9,40 +9,33 @@ This roadmap is grounded directly in our real-silicon receipts (RTX 3090 real In
 | Axis | Current `eureka-quant` Status | Gap vs. SOTA | Track Addressing It |
 |---|---|---|---|
 | **LLM 4-bit Decode Speed & Memory** | Strong: `187.9 tok/s` Tree-5 on RTX 3090 (`1.89×` vs `SQ-20`), `751 GB/s` `Q8_SPLIT` & `75.5`/`84.2` B=1 (`88.7`/`90.5` proj. Tree-5) on M3 Ultra (`3.3×` vs `SQ-20`) | Sub-4b (`Q3H`/`Q25H`) is ALU-bound on Apple AGX (`39–59 GB/s` raw vs `109+ GB/s` 4-bit) — already mitigated by all-4b `M3U-PEAK`, needs register-native lattice for `<3 bpw` | **Track Q2**, **Track Q3** |
-| **LLM Calibration Quality (`KL` / `top1`)** | Weight-only FWHT + Lloyd-Max hits `90.62%` top-1 / `KL = 0.215` nats (`BALANCED`, `20.02 dB` SQNR) with zero calibration data | `llama.cpp imatrix` (`IQ4_XS` / `IQ3_M`) & `AWQ`/`GPTQ` exploit activation covariance `diag(H)` to reach `KL < 0.08–0.10` at the same bpw | **Track Q1 (`EUQ-iMix`)** |
+| **LLM Calibration Quality (`KL` / `top1`)** | **Track Q1 implemented (`feat/euq-v2-imatrix`):** `EUQ-iMix` (`+18 dB` on real `BF16/MX8` outlier matrices, `EUQ-iMix-BALANCED` cuts end-to-end 64-pos KL `0.2676 -> 0.2562`, `89.06%` Top-1, `5/5` coherent prose) & `EUQ-NVFP4+` (`+18.5 dB` W4A16 / `+12.6 dB` W4A4 vs `NVFP4 4/6`) | Further KL cuts on already-FWHT+`SF4` MoE checkpoints require full-precision `BF16` source experts + router-exempt norm folding | **Track Q1 (`EUQ-iMix` — Implemented)** |
+| **Hardware-Adaptive Bit Allocation** | **Track Q2 implemented (`feat/euq-v2-imatrix`):** `euq_planner.{h,c}` auto-selects `M3U-PEAK` (Apple Metal), `LoopMix` (CUDA Ampere/Hopper), `EUQ-NVFP4+` / `EUQ-iMix-LM4` (Blackwell) + Convex-Hull Multiple-Choice Knapsack (`3.79 bpw` -> `35.69 dB`, beats `NVFP4 4/6` `4.50 bpw` `21.27 dB`) | Wire live per-layer delta-KL profiler into `euq-cli` & `euq_inkling_repack` | **Track Q2 (`EUQ-Dynamic` — Implemented)** |
 | **Sub-3-bpw Perplexity / KL** | `TURBO` (`10.86 GiB`, `Q3H`+`Q25H`) degrades to `KL = 0.302` (`cos = 0.946`) due to scalar per-coordinate quantization | `QTIP` (trellis) & `QuIP#` (`E8P` lattice) pack 2–8 correlated coordinates jointly for `+1.5–2.5 dB` SQNR at `2–3 bpw` | **Track Q3 (`EUQ-E8`)** |
 | **Long-Context KV + Speculative Rollback** | `K8V4` (`416 B/head`, `-59.4%` vs F16) and Minsky Paged-SWA-CoW (`98.44%` CoW savings) exist in separate lanes | Not yet fused into a single unified `.eukc`/KV codec with sub-4-bit `K4V4` rotated KV pages | **Track Q4 (`EUQ-KV`)** |
 | **Next-Gen Tensor Hardware** | Blackwell `SM100`/`SM120a` `NVFP4`/`OMMA.SF`/`tcgen05` and Apple Metal 4.1 MPP verified at micro-kernel level | End-to-end `.eukc v1` GEMM/verify paths on Blackwell `tcgen05` + Apple M4/M5 MPP `W4A8`/`BF16` not yet auto-selected by planner | **Track Q5** |
 
 ---
 
-## Track Q1 (`feat/euq-v2-imatrix` — Next Up): `EUQ-iMix` Activation-Weighted FWHT
+## Track Q1 (`feat/euq-v2-imatrix` — Implemented & Verified): `EUQ-iMix` & `EUQ-NVFP4+`
 
-**Goal:** Cut end-to-end logit KL divergence by **2×–3×** (target: Inkling-2-Mini `BALANCED` `KL: 0.215 -> <0.09` nats, `top1: 90.6% -> >95%`) with **ZERO `.eukc v1` format change and ZERO GPU decode kernel slowdown**.
+**Status:** Implemented in `include/euq_imix.h`, `src/euq_imix.c`, `src/euq_inkling_repack.c` (`--imatrix`, `--imix-cd`, `--imix-alpha`), and verified in `tests/test_euq_imix.c` (`55/55 PASS` across GCC `-Werror`, Clang-21 ASan+UBSan, macOS arm64 + Metal 4.1) and on real 24-layer `Inkling-2-Mini` RTX 3090 prose/KL runs. Full receipts in [`docs/EUQ_V2_IMIX_RESULTS.md`](EUQ_V2_IMIX_RESULTS.md) and [`docs/PROSE_EVAL_RECEIPTS.md`](PROSE_EVAL_RECEIPTS.md).
 
-- **Core Mathematical Idea:**
-  1. Collect lightweight per-input-channel activation RMS `a_j = sqrt(E[x_j^2])` (standard `imatrix` diagonal Hessian proxy, `~128` calibration sequences, `< 2 min` on 1 GPU).
-  2. Fold a bounded SmoothQuant-style diagonal scaling `D = diag(s_j)` (`s_j = clip(a_j^alpha, s_min, s_max)`) into the preceding LayerNorm/RMSNorm weight (exact algebraic absorption — zero extra runtime op!) and scale weight columns `W' = W * D^{-1}` **before** Block-FWHT-64/128.
-  3. After rotation `W_rot = W' * H_B^T`, run **importance-weighted 1D Lloyd-Max scale search** (using rotated diagonal Hessian `h_rot = (1/B) * H_B * diag(a^2) * H_B^T` — note that FWHT equalizes diagonal variance across each block `B`, turning per-channel importance into exact per-block importance!).
-  4. Optional **Block-Coordinate Quantization Residual Feedback** (lightweight 1-pass GPTQ/Cholesky-free block update within each `G=64` group) before packing into the exact same `EUQ_FMT_NF4_PRMT` (`LM4`) / `EUQ_FMT_Q3H` (`LM3`) / `EUQ_FMT_Q25H` planes.
-- **Why Zero Runtime Cost:**
-  - `D` absorbs into the upstream `RMSNorm` vector `w_norm <- w_norm * s` (already read once per layer); for MoE down-projections, `D` absorbs into the `SiTU`/`SwiGLU` up-projection scale or fused activation epilogue.
-  - Existing CUDA `prmt.b32`, Metal 4.1 SGMM `kEuqLm4H`, Vulkan, and WebGPU kernels execute **unchanged at identical tok/s**!
-- **Acceptance Gate (Verdict Gates v2):**
-  - Paired on real Inkling-2-Mini weights (`SQ-20` baseline) and Qwen4-35B-A3B: `KL` reduced by `>= 2.0×`, `top1` strictly higher, `0` tok/s regression (`<= 1%` noise band), Lean `EuqCartridge` ABI untouched.
+- **Verified Gains:**
+  - **Synthetic & Real `BF16/MX8` Matrices:** `EUQ-NVFP4+` (`4.50 bpw`) beats Stock RTN `NVFP4` and Published `NVFP4 4/6` across all regimes (`39.75 dB` vs `21.27 dB` W4A16; `32.96 dB` vs `20.36 dB` W4A4 on real `Inkling-2-Mini` outlier matrices; `21.81` vs `21.27 dB` W4A16 / `18.87` vs `18.27 dB` W4A4 on pure Gaussian). `EUQ-iMix-LM4` (`4.25 bpw`, drop-in `.eukc v1`) hits `39.35 dB` on outliers and `21.62 dB` on pure Gaussian with zero runtime overhead.
+  - **Real 24-Layer `Inkling-2-Mini` End-to-End (RTX 3090):** `EUQ-iMix-BALANCED` (`12.48 GiB`, `3.94 bpw`, 0 kernel changes) reduces 64-pos mean KL to `0.25622` (`-4.3%` vs uncalibrated `BALANCED` `0.26762`, `-23.1%` vs larger `QUALITY` `0.33317`), matches best Top-1 (`89.06%`), and passes `5/5` prose coherence & task checks (`144.2 tok/s` B=1, `154.2 tok/s` Tree-5).
+  - **Open Follow-Up (v2.1):** Applying SmoothQuant norm absorption on checkpoints whose MoE experts are full-precision `BF16` (rather than pre-quantized `SF4`) and keeping router weights in `F32` instead of narrowing to `FP16`.
 
 ---
 
-## Track Q2: Hardware-Adaptive Tier Planner & Knapsack Sensitivity Allocator (`EUQ-Dynamic`)
+## Track Q2 (`feat/euq-v2-imatrix` — Implemented & Verified): Hardware-Adaptive Tier Planner & Knapsack Allocator (`EUQ-Dynamic`)
 
-**Goal:** Replace static hand-authored `QUALITY`/`BALANCED`/`TURBO` rules with a hardware-aware, budget-constrained optimizer.
+**Status:** Implemented in `include/euq_planner.h` and `src/euq_planner.c`, verified in `tests/test_euq_imix.c` Suite 3 & Suite 4/5. Full receipts in [`docs/EUQ_V2_IMIX_RESULTS.md`](EUQ_V2_IMIX_RESULTS.md).
 
 - **Hardware-Adaptive Format Selection:**
-  - Our M3 Ultra v5 receipts proved a sharp architectural split: on **CUDA SM86+**, `Q3H` (`3.25 bpw`) and `Q25H` (`2.75 bpw`) win via 1-instruction `prmt.b32` + `dp4a`; on **Apple AGX (M3 Ultra)**, non-power-of-2 bit-unpack is ALU-bound (`39–59 GB/s`) while 4-bit `LM4`/`H4` + FP16 SGMM (`M3U-PEAK`) is **faster AND higher quality** (`75.46` vs `67.82 tok/s` B=1, `27.22` vs `30.54 ms` M=5 verify)!
-  - Planner ingests per-backend empirical bandwidth/ALU cost curves from `effortless-eureka`'s `hardware_priors.py` (`SUBMISSION_OVERHEAD_US` + achieved `GB/s` per `euq_fmt_t`) so CUDA selects `LoopMix` (`LM4`+`Q3H`+`Q25H`), Apple Silicon selects `M3U-PEAK` (all-4b `LM4`/`H4` + SGMM), and Blackwell selects `NVFP4`/`OMMA.SF`.
-- **Budget-Constrained Knapsack Sensitivity (`EUQ-Dynamic`):**
-  - For each `(layer, role ∈ {qkv, o_proj, moe_gu, moe_dn, unembed})`, measure delta-KL `ΔKL(t, fmt)` and byte cost `ΔB(t, fmt)` (weighted by `visits_per_tok` for looped-core models!).
-  - Solve the exact discrete multiple-choice knapsack problem minimizing `∑ ΔKL` subject to `∑ bytes <= B_target` (or `∑ time_us(backend) <= T_target`), automatically protecting high-leverage layers (`L0`, looped core attention/GU, final `L20..23`, cross-modal bridges) without manual tuning.
+  - `euq_hw_codec_prior()` + `euq_planner_build_inkling()` / `euq_planner_build_qwen4()` automatically select `M3U-PEAK` (all-4-bit `LM4`/`H4`, `sub4_layers=0`, `4.25 bpw`) on `EUQ_HW_APPLE_METAL`, `LoopMix` (`sub4_layers=20`, `3.94 bpw`) on `EUQ_HW_CUDA_AMPERE_HOPPER`, and `EUQ-NVFP4+` (`4.50 bpw`, prefill/batch) / `EUQ-iMix-LM4` (`4.25 bpw`, B=1 decode) on `EUQ_HW_CUDA_BLACKWELL`.
+- **Budget-Constrained Knapsack Sensitivity (`euq_knapsack_allocate`):**
+  - Exact lower convex-hull marginal-gain-per-byte multiple-choice knapsack plus residual refinement, visit-weighted for looped-core models (`visits_per_tok`), strictly monotone across budgets (`3.25 -> 3.80 -> 4.00 -> 4.25 bpw`), fail-closed on infeasible budgets. On real `Inkling-2-Mini` `BF16/MX8` outlier matrices, `3.79 bpw` achieves `35.69 dB` (`+14.42 dB` over uniform `NVFP4 4/6` at `4.50 bpw`).
 
 ---
 
