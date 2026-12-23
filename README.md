@@ -1,84 +1,112 @@
 # Eureka Quant (`eureka-quant`)
 
-**Unified Quantization Codecs, Formal Lean 4.37.1 Proofs & Hardware-Co-Designed Research Lab.**
+**Unified Quantization Codecs (`EUQ v2`), Standalone Lean `v4.37.1` Formal Proofs & Hardware-Co-Designed Multi-Backend Kernels.**
 
-`eureka-quant` consolidates the `.eukc v1` universal quantization cartridge format, C11 encoders/packers/oracles, multi-backend GPU kernels (CUDA, Metal 4.1, Vulkan SPIR-V, WebGPU WGSL), and standalone Lean 4.37.1 machine-checked proofs developed across `eureka-engine` (`0e8dd8d8`) and `effortless-eureka` (`e81ab6a7`).
-
----
-
-## Why `eureka-quant` Exists
-
-Most quantization repositories optimize either **offline calibration quality** (slow scalar/LUT decode) or **one GPU vendor's GEMV kernel** (fragile layouts, silent overflow, no container-level quality guard). `eureka-quant` treats quantization as a **single co-designed stack**:
-
-1. **Zero-copy `.eukc v1` cartridge container (`include/euq_cartridge.h`)**: 4096 B fixed little-endian header, 256 B split-plane tensor TOC entries, 16 KiB `mmap` page-aligned arena, 256 B GPU plane alignment, Castagnoli CRC32C payload integrity, and baked-in Verdict Gates v2 quality telemetry that refuses degraded packs at `euq_open()` time.
-2. **Hardware-co-designed multi-domain codecs**:
-   - **LLM** (`euq_llm.{h,c}`): Block-FWHT-64/128 Hadamard rotation, 0-LDS register-PRMT non-linear codebooks (`LM4`, `NF4`, `FP4-E2M1`, `E3M0`, `LM3`, `DUAL25`), 128 B warp-swizzled `H4`, and `EUQ-LoopMix` depth/sensitivity-aware mixed precision (`QUALITY` / `BALANCED` / `TURBO` + Apple Silicon `M3U-PEAK`).
-   - **Creative DiT / Video / Audio** (`euq_dit.{h,c}`): `EUQ-SVD4` (SmoothQuant + rank-16/32 FP16 outlier branch + FWHT-64 + `16×128` XOR-swizzled `m16n8k64.s4`), `EUQ-StepMix` (base 4-bit + nested `+2 bpw` zero-extra-scale refinement plane `q6 = 4*q4 + (u2 - 2)`), and `EUQ-VAE3D` (temporal-flicker-free 3D Video VAE + strict FP32 48 kHz audio vocoder).
-   - **Multimodal / Vision / Perception** (`euq_mm.{h,c}`): `EUQ-MM4` / `EUQ-MM8` Outlier-Channel-Split (top `1.2%` 16-aligned FP16 hot side-lane + FWHT-64 quantized bulk) + automatic Cross-Modal Attention-Bridge Preservation (`mm.*`, `multi_modal_projector`, SAM 3 Presence/Mask heads, detector/depth heads).
-3. **Machine-checked Lean 4.37.1 proof core (`lean/`)**: Zero Mathlib, zero `sorry`, zero custom axioms, zero `ofReduceBool` — formally certifying Hadamard orthogonality/involution across all subgroup widths (`8..128`), bit-exact codecs (`E2M1`, `UE4M3`, `DP4A`, `K8V4`, borrow-free `SWAR`, `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`Q8_SPLIT`/`IQ*`), `EuqBlockQ8_1` 48 B layout, `EUQ-MM4` outlier bijection, `16×128` XOR swizzle, `StepMix` bounds, and `.eukc v1` non-overlapping arena partitioning.
+`eureka-quant` provides a zero-dependency C11 quantization library (`libeuq_imix`), `.eukc v1` zero-copy cartridge container, multi-backend GPU kernels (CUDA, Apple Metal 3/4.1, Vulkan SPIR-V, WebGPU WGSL), HuggingFace exporter (`tools/euq_convert.py`), and `81/81` machine-checked Lean `v4.37.1` proofs (`0` Mathlib, `0` sorry, `0` custom axioms).
 
 ---
 
-## Format Family Summary
+## Three Public Formats, Two Shipping Tiers
 
-| Domain | Format(s) | Effective bpw | Core Technique | Primary Target(s) |
-|---|---|---:|---|---|
-| **Container** | `.eukc v1` (`0x434B5545`) | — | 4096 B hdr, 256 B TOC, 16 KiB `mmap`, CRC32C, Verdict Gates v2 | CPU / CUDA / Metal / Vulkan / WebGPU |
-| **LLM (4-bit)** | `EUQ-H4` (`H4_SWIZZLE`), `EUQ-LM4` / `NF4` / `E2M1` / `E3M0` (`NF4_PRMT`) | `4.125–4.25` | FWHT-64/128 + 128 B warp swizzle / 0-LDS PRMT / FP16 SGMM (`kEuqLm4H`) | CUDA SM75–120a, Metal 3/4.1, Vulkan, WebGPU |
-| **LLM (sub-4b)** | `EUQ-Q3H` (`LM3`), `EUQ-Q25H` (`DUAL25`) | `3.25` / `2.75` | 3-plane split (`q2`/`scales`/`q1|qm`), 1-instr PRMT | CUDA SM86–120a (bandwidth-bound MoE) |
-| **LLM (Mixed)** | `EUQ-LoopMix` (`QUALITY`/`BALANCED`/`TURBO`/`M3U-PEAK`) | `3.3–4.25` | Visit-weighted & boundary-protected per-layer precision allocation | Inkling-2-Mini (48 visits), Qwen4-35B-A3B |
-| **LLM (8-bit / FP4)** | `Q8_SPLIT` (101/108), `NVFP4` (`E2M1+UE4M3`), `Q6_K_BP3` | `8.5` / `4.5` / `6.56` | Split-plane 16 B `uint4` loads; Blackwell `OMMA.SF` / `tcgen05` | B200, H100, SM120a, RTX 3090, M3 Ultra |
-| **KV Cache** | `K8V4` (`Q8_0` K + `NVFP4-G16` V) | `6.5` avg (`416 B/head`) | Hadamard-rotated K/V, asymmetric `272 B / 144 B` 16 B-aligned stride | CUDA, Vulkan, Metal 4.1 |
-| **DiT / Video / Audio** | `EUQ-SVD4`, `EUQ-StepMix`, `EUQ-VAE3D`, `W4A8`, `Q8_G64` | `4.3–6.3` | SmoothQuant + rank-16/32 SVD + FWHT-64 + nested `+2 bpw` register residual | CUDA `m16n8k64.s4`, Metal 4.1 MPP |
-| **Multimodal / Vision** | `EUQ-MM4`, `EUQ-MM8` | `4.3–8.3` | Top-`1.2%` FP16 outlier side-lane + FWHT-64 bulk + bridge preservation | Vision encoders (`mmproj`, SAM 3, YOLO, Depth) |
-| **GGUF Serving** | `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `IQ4_NL`, `IQ3_XXS`, `IQ3_S`, `IQ2_S` | `2.56–8.5` | Formally certified layouts + borrow-free `SWAR` sign negation (`QuantBit.lean`) | All 10 curated backends in `effortless-eureka` |
+Instead of a sprawling format matrix, `eureka-quant` centers on **three public formats** packaged into **two shipping tiers** (`EUQ-12G`, `M3U-PEAK`, `BALANCED`, `TURBO`, and `QUALITY` are hardware planner presets that mix these three formats rather than separate codecs):
 
----
-
-## Verified Headline Speeds (Receipts in [`docs/BENCHMARK_LEDGER.md`](docs/BENCHMARK_LEDGER.md))
-
-| Hardware | Workload / Format | Measured Result | Baseline Comparison | Quality / Parity |
+| Public Format | Internal Codec ID | Quant bpw | Size vs NVFP4 | Primary Role |
 |---|---|---:|---:|---|
-| **RTX 3090 (SM86)** | Inkling-2-Mini real weights — `EUQ-LoopMix BALANCED` + DSpark Tree-5 | **`187.90 tok/s`** (`149.91` B=1) | `1.89×` vs `SQ-20` B=1 (`99.42`), `12.49` vs `18.02 GiB` | `top1=90.62%`, `KL=0.215`, `cos=0.9676`, `20.02 dB` SQNR |
-| **RTX 3090 (SM86)** | Inkling-2-Mini real weights — `EUQ-LoopMix TURBO` + DSpark Tree-5 | **`195.34 tok/s`** (peak `224.70`) | `1.96×` vs `SQ-20` B=1, `10.86` vs `18.02 GiB` | `top1=87.50%`, `KL=0.302`, `cos=0.9457`, `18.76 dB` SQNR |
-| **Apple M3 Ultra (Metal 4.1)** | Inkling-2-Mini 48-visit cold-DRAM — `v5 M3U-PEAK` (All-4b MTL4 + SGMM) | **`75.46` / `84.17 tok/s`** B=1 (wall/GPU); **`88.7` / `90.5 tok/s`** proj. Tree-5 (`α=2.54`) | **`3.3×`** vs Upstream `SQ-20` (`27.03 tok/s`), DSpark `1.43 ms` wall / `1.13 ms` GPU | `1675/1675 PASS`, `0` NaNs, MTL4 vs MTL3 bit-exact (`diff=0`) |
-| **Apple M3 Ultra (Metal 4.1)** | `Q8_SPLIT` (16 B `uint4` loads) / Metal 4.1 MPP DiT GEMM | **`715–751 GB/s`** (`89–94%` of 800 GB/s); **`17.4 TFLOP/s`** FP16→FP32 (`19.0` BF16 / `16.6 TOPS` INT8) | `1.51×`–`1.71×` paired AB/BA vs baseline | `err <= 6.1e-5` (`Q8_SPLIT`), `0.0` (MPP FP64 probe) |
-| **NVIDIA B200 (SM100)** | `Q8_SPLIT` M=1 (`4096×4096`) / `NVFP4` M=1 | **`1452.42 GB/s`** (`12.29 us`) / **`460.96 GB/s`** (`20.54 us`) | `0` memcheck errors, 192 MiB L2 flush | `err = 4.77e-7` (`Q8_SPLIT`), `8.39e-5` (`NVFP4`) |
-| **NVIDIA H100 (SM90a)** | `Q8_SPLIT` M=1 / Hopper `WGMMA` (`2048³`) | **`1236.65 GB/s`** (`14.43 us`) / **`102.18 TFLOP/s`** | `0` memcheck errors, 192 MiB L2 flush | `err = 4.77e-7` (`Q8_SPLIT`), `0.0` (`WGMMA`) |
-| **RTX PRO 6000 (SM120a)** | `Q8_SPLIT` M=1 / Blackwell `OMMA.SF` | **`671.15 GB/s`** (`26.59 us`) / **`55.23 TFLOP/s`** | Native SM120a `OMMA.SF` verified in SASS | `err = 4.77e-7` (`Q8_SPLIT`), `0.0` (`OMMA.SF`) |
+| **`EUQ-NVFP4+`** | `euq_nvfp4_plus` | `4.50` | `1.00x` | **Tier 1 (Blackwell):** Drop-in OCP `FP4 E2M1` + `g=16` `UE4M3FN` (`W4A16` & true `W4A4`) with `iMix` channel scaling, Block-FWHT-16, exact 16-tick scale search, and weighted Hadamard CD |
+| **`EUQ-4`** | `euq_imix_lm4` (0-calib: `euq_lm4`) | `4.25` | **`-5.6%`** (`-12%` vs `Q4_K_M`) | **Tier 1 (All GPUs):** Daily driver across CUDA SM75–120a, Apple Metal 3/4.1, Vulkan, and WebGPU; Block-FWHT-64 + 16-level Lloyd-Max + `iMix` CD in `.eukc v1` |
+| **`EUQ-3`** | `euq_imix_q3h` | `3.25` | **`-27.8%`** | **Tier 2 (VRAM-Tight CUDA MoE):** 3-plane 8-level Lloyd-Max for sparse MoE experts on CUDA (`prmt.b32`); Apple Metal stays all-4-bit `EUQ-4` (`M3U-PEAK`) to avoid AGX sub-4b ALU drag |
+
+- **Tier 1 — Best Pound-for-Pound (`--tier p4p`):** `EUQ-NVFP4+` (`4.50 bpw`) for Blackwell `OMMA.SF`/`tcgen05` (`W4A16` and `W4A4`), or `EUQ-4` (`4.25 bpw`) for higher bandwidth and lower memory across all GPUs.
+- **Tier 2 — 12 GB Card Tier (`--tier 12gb` / `EUQ-12G`):** Keeps `100%` of attention and dense layers in `EUQ-4` (`4.25 bpw`) while quantizing MoE experts to `EUQ-3` (`3.25 bpw`), fitting 26B–55B MoE flagships into `10.6–10.9 GiB` on a 12 GB GPU.
+
+*(Specialized creative/multimodal `.eukc v1` codecs — `EUQ-SVD4`, `EUQ-StepMix`, `EUQ-VAE3D`, `EUQ-MM4`/`MM8`, `K8V4`, and `Q8_SPLIT` — are documented in [`docs/FORMAT_CATALOG.md`](docs/FORMAT_CATALOG.md).)*
 
 ---
 
-## Quickstart
+## Flagship Multi-Model Results (Raw BF16 & Native `.eukc v1`)
+
+Full receipts, methodology, `220`-generation prose coherence audit, and honest caveats live in [`docs/MULTI_MODEL_BF16_BENCHMARK.md`](docs/MULTI_MODEL_BF16_BENCHMARK.md) and [`docs/PROSE_EVAL_RECEIPTS.md`](docs/PROSE_EVAL_RECEIPTS.md).
+
+### 1. Flagship Models: `Gemma-4-26B-A4B-it` & `Inkling-2-Mini`
+
+| Flagship Model | Tier / Method | Quant bpw | Size (GiB) | Fidelity vs Reference | Speed / Audit |
+|---|---|---:|---:|---|---|
+| **`Gemma-4-26B-A4B-it`** (`48.07 GiB` BF16, `97.0%` LM, `44.6x` outliers) | `NVFP4-4/6` (Published) | `4.50` | `15.29` VLM (`14.22` text) | KL `0.04785`, p99 `0.900`, Top-1 `93.75%`, `21.22 dB` | `5/5` coherent, `0` loops |
+| **`Gemma-4-26B-A4B-it`** | **`EUQ-NVFP4+` (Tier 1)** | `4.50` | `15.29` VLM (`14.22` text) | **KL `0.03167` (`-34%`), p99 `0.353` (`-61%`), Top-1 `97.50%`, `22.97 dB`** | `5/5` coherent, `0` loops |
+| **`Gemma-4-26B-A4B-it`** | **`EUQ-4` (Tier 1)** | `4.25` | `14.58` VLM (`13.51` text) | **KL `0.03071` (`-36%`, best), Top-1 `95.62%`, `22.86 dB`** | `5/5` coherent, `0` loops |
+| **`Gemma-4-26B-A4B-it`** | **`EUQ-12G` (Tier 2 — 12 GB)** | `3.32` | **`11.92` VLM (`10.85` text)** | **KL `0.05169` (`2.0x` < `EUQ-3`), Top-1 `95.62%` (beats `15.29 GiB` `4/6`!)** | `5/5` coherent, `0` loops |
+| **`Inkling-2-Mini`** (~55B Looped MoE, `18.02 GiB` `SQ-20` ref) | **`EUQ-iMix-BALANCED` (Tier 1)** | `3.94` | `12.48` (`.eukc v1`) | 64-pos KL `0.25622` (`-4.3%` vs uncalib), Top-1 `89.06%` | RTX 3090 `144.2` B=1 / `154.2` Tree-5 tok/s, `5/5` tasks |
+| **`Inkling-2-Mini`** | **`EUQ-iMix-TURBO` (Tier 2 — 12 GB)** | `3.41` | **`10.86`** (`.eukc v1`) | **KL `0.34686` (`-18.7%`), Top-1 `87.50%` (`+7.81 pp`, beats `12.61 GiB` `QUALITY`!)** | **RTX 3090 `156.7` B=1 (`1.62x`) / `180.8` Tree-5 tok/s**, `5/5` tasks |
+| **`Inkling-2-Mini`** (Apple M3 Ultra Metal 4.1) | **`M3U-PEAK` (All-4b `EUQ-4`)** | `4.25` | All-4b MTL4 + SGMM | `1675/1675 PASS`, MTL4 vs MTL3 bit-exact (`diff=0`) | **`75.46` / `84.17 tok/s`** B=1 (wall/GPU); **`88.7` / `90.5`** proj. Tree-5 (`3.3x` vs `SQ-20`) |
+
+### 2. Dense, Sparse-MoE & Hybrid Validation (`W4A16` & True `W4A4`)
+
+| Model (Real Outliers) | Regime | `BF16` PPL | `NVFP4-RTN` (`4.50`) | `NVFP4-4/6` (`4.50`) | **`EUQ-NVFP4+` (`4.50`)** | **`EUQ-4` (`4.25`)** | `EUQ-3` (`3.25`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`Mistral-7B-Instruct-v0.3`** (`115.8x`) | W4A16 | `7.5772` | `8.0001` (`+0.423`) | `7.9621` (`+0.385`) | **`7.6727`** (`+0.096`, `4.03x` less) | **`7.6555`** (`+0.078`, **`4.92x` less**) | `8.0253` (`+0.448`) |
+| **`Mistral-7B-Instruct-v0.3`** (`115.8x`) | **W4A4** | `7.5772` | `8.1405` (`+0.563`) | `8.0834` (`+0.506`) | **`7.7597`** (`+0.183`, beats W4A16 `4/6`!) | — | — |
+| **`OLMoE-1B-7B`** (`20.8x`, 64-exp MoE) | W4A16 | `9.9465` | `10.4381` (`+0.492`) | `10.3304` (`+0.384`) | **`10.1934`** (`+0.247`) | **`10.1974`** (`+0.251`, best KL `0.011`) | `11.2482` (`+1.302`) |
+| **`OLMoE-1B-7B`** (`20.8x`, 64-exp MoE) | **W4A4** | `9.9465` | `10.8081` (`+0.862`) | `10.6436` (`+0.697`) | **`10.4424`** (`+0.496`, `-42%` KL) | — | — |
+| **`Qwen3.5-4B`** (`53.5x`, Hybrid DeltaNet) | W4A16 | `11.9308` | `12.6342` (`+0.703`) | `12.2187` (`+0.288`) | **`12.2163`** (`+0.286`, `-29%` KL) | `12.2530` (`+0.322`, `-16%` KL) | `13.9110` (`+1.980`) |
+| **`Qwen3.5-4B`** (`53.5x`, Hybrid DeltaNet) | **W4A4** | `11.9308` | `13.2094` (`+1.279`) | `12.7028` (`+0.772`) | **`12.5843`** (`+0.654`, beats W4A16 RTN!) | — | — |
+
+On `Mistral-7B` Prompt 4 multi-step arithmetic (`160 -> 60 -> 100 -> 144 -> 36`), all three uncalibrated 4-bit baselines (`NVFP4-RTN`, `NVFP4-4/6`, and 0-calib `EUQ-LM4`) fail arithmetic, while `EUQ-NVFP4+`, `EUQ-4`, and 3.25-bit `EUQ-3` all compute every step accurately. All `170/170` prose generations across all four instruct models pass coherence with `0` `U+FFFD` and `0` repetition loops.
+
+---
+
+## How It's Built & Runtime Compatibility
+
+| Runtime | Bucket 1 — Zero-PR Drop-In (Works Today) | Bucket 2 — Plugin / Upstream PR Roadmap |
+|---|---|---|
+| **`eureka-engine`** | **Native `.eukc v1` zero-copy `mmap` today** (`EUQ-4`, `EUQ-3`, `EUQ-12G`, `M3U-PEAK`, `LoopMix`) across CUDA SM75–120a, Apple Metal 3/4.1, Vulkan SPIR-V, and WebGPU WGSL. | Wire Blackwell `SM100` `tcgen05` / `SM120a` `OMMA.SF` online `Block-FWHT-16` epilogue for full `EUQ-NVFP4+` `W4A4`. |
+| **`vLLM` / `SGLang` / `TensorRT-LLM`** | **`tools/euq_convert.py --tier p4p --format nvfp4-plus --rotation none`** exports standard `compressed-tensors` `nvfp4-pack-quantized` safetensors (`weight_packed`, `weight_scale`, `weight_global_scale=1/gs`) with exact 16-tick scale search + auto Model Card. | Fuse ~30-line online `Block-FWHT-16` + diagonal scaling inside `scaled_fp4_quant` for full `--rotation hadamard16` `EUQ-NVFP4+`, or ship a custom PyTorch op plugin for `EUQ-4`/`EUQ-3`. |
+| **`llama.cpp`** | SmoothQuant pre-folded `BF16` safetensors feed directly into existing `imatrix` GGUF conversion today. | Add native `GGML_TYPE_EUQ4` block type for `EUQ-4` split planes and FWHT-64 activation rotation. |
+
+---
+
+## Quickstart & 1-Command Conversion
 
 All builds target scratch directories outside the source tree (`OUT=/tmp/eureka-quant-build`):
 
 ```bash
-# 1. Build & run strict C11 unit tests + CLI (GCC -Wall -Wextra -Werror)
-make OUT=/tmp/eureka-quant-build test-gcc
+# 1. Build compiled C11 libeuq_imix shared library + run GCC -Werror & Clang ASan/UBSan suites
+make OUT=/tmp/eureka-quant-build lib-imix test-gcc test-asan
 
-# 2. Build & run Clang ASan + UBSan (-fno-sanitize-recover=all -Werror)
-make OUT=/tmp/eureka-quant-build test-asan
-
-# 3. Inspect EUQ-LoopMix mixed-precision layer plans
-/tmp/eureka-quant-build/gcc/bin/euq-cli plan inkling --tier balanced --json
-/tmp/eureka-quant-build/gcc/bin/euq-cli plan qwen4 --tier balanced --json
-
-# 4. Independently verify the Lean 4.37.1 formal proof core (0 Mathlib, 0 sorry, 0 custom axioms)
+# 2. Independently verify the standalone Lean v4.37.1 proof core (81/81 theorems, 0 Mathlib, 0 sorry)
 make OUT=/tmp/eureka-quant-build test-lean
 
-# 5. (macOS) Compile Metal quantization shaders (-Wall -Wextra -Werror)
+# 3. (macOS) Compile Metal 3.2 / 4.1 quantization shaders (-Wall -Wextra -Werror)
 make OUT=/tmp/eureka-quant-build test-metal
+
+# 4. Convert any HF raw-BF16 model into Tier 1 (vLLM/SGLang/TRT-LLM drop-in NVFP4) or Tier 2 (12 GB .eukc)
+python3 tools/euq_convert.py --model google/gemma-4-26B-A4B-it \
+  --out /tmp/euq-export/gemma4-26b-euq-nvfp4 --tier p4p --format nvfp4-plus --rotation none \
+  --calib-file /path/to/wikitext2_train.txt --lib /tmp/eureka-quant-build/libeuq_imix.so --verify
+
+python3 tools/euq_convert.py --model google/gemma-4-26B-A4B-it \
+  --out /tmp/euq-export/gemma4-26b-euq-12gb --tier 12gb \
+  --calib-file /path/to/wikitext2_train.txt --lib /tmp/eureka-quant-build/libeuq_imix.so --verify
+
+# 5. Inspect hardware-adaptive EUQ-LoopMix plans
+/tmp/eureka-quant-build/gcc/bin/euq-cli plan inkling --tier balanced --json
+/tmp/eureka-quant-build/gcc/bin/euq-cli plan qwen4 --tier balanced --json
 ```
+
+For 1-click conversion on Google Colab (A100/H100), open [`notebooks/euq_convert_colab.ipynb`](notebooks/euq_convert_colab.ipynb).
 
 ---
 
 ## Repository Map & Documentation
 
-- [`include/`](include/) & [`src/`](src/): Zero-dependency C11 `.eukc v1` container, `EUQ-LLM`, `EUQ-DiT`/`StepMix`/`VAE3D`, `EUQ-MM4`/`MM8`, `euq-cli`, and `euq-inkling-repack`.
+- [`include/`](include/) & [`src/`](src/): Zero-dependency C11 `.eukc v1` container, `EUQ-iMix` / `EUQ-NVFP4+` (`euq_imix.{h,c}`), hardware planner & knapsack (`euq_planner.{h,c}`), `EUQ-LLM`/`DiT`/`MM`, `euq-cli`, and `euq-inkling-repack`.
+- [`tools/`](tools/) & [`notebooks/`](notebooks/): `tools/euq_convert.py` (1-command HF exporter), `tools/bench_bf16_models.py` (reproducible raw-BF16 benchmark harness), and `notebooks/euq_convert_colab.ipynb`.
 - [`kernels/`](kernels/): Hand-tuned hardware kernels for CUDA (`kernels/cuda/`), Apple Metal 3/4.1 (`kernels/metal/`), Vulkan SPIR-V (`kernels/vulkan/`), and WebGPU WGSL (`kernels/webgpu/`).
-- [`lean/`](lean/): Standalone Lean 4.37.1 proof library (`EurekaQuant.{Hadamard,QuantBit,EuqCartridge,Audit}`).
-- [`tests/`](tests/): C11 / CUDA correctness & tamper tests (`test_euq_llm.c`, `euq_dit_test.c`, `euq_mm_test.c`, CUDA micro-benchmarks).
-- [`docs/FORMAT_CATALOG.md`](docs/FORMAT_CATALOG.md): Complete byte-level specification of every container, codec, codebook, split-plane layout, and Lean theorem mapping.
-- [`docs/BENCHMARK_LEDGER.md`](docs/BENCHMARK_LEDGER.md): Verbatim silicon receipts across RTX 3090, Apple M3 Ultra, H100, B200, and RTX PRO 6000 plus honest SOTA gap analysis.
-- [`docs/ROADMAP_AND_IDEAS.md`](docs/ROADMAP_AND_IDEAS.md): Active research roadmap (`EUQ-iMix` `imatrix`-weighted FWHT, hardware-adaptive knapsack planner, register-resident `EUQ-E8` lattice, `EUQ-KV` + Minsky CoW, Blackwell `tcgen05` & Apple M4/M5 MPP).
+- [`lean/`](lean/): Standalone Lean `v4.37.1` proof library (`EurekaQuant.{Hadamard,QuantBit,EuqCartridge,Audit}` — `81/81` public theorems audited at compile time).
+- [`tests/`](tests/): C11 / CUDA correctness, sanitizer, and tamper suites (`test_euq_llm.c`, `test_euq_imix.c`, `euq_dit_test.c`, `euq_mm_test.c`).
+- [`docs/MULTI_MODEL_BF16_BENCHMARK.md`](docs/MULTI_MODEL_BF16_BENCHMARK.md): Full 5-model raw-BF16 & native `.eukc` benchmark report (`W4A16`, true `W4A4`, `EUQ-12G`, verbatim math rescue).
+- [`docs/PROSE_EVAL_RECEIPTS.md`](docs/PROSE_EVAL_RECEIPTS.md): Verbatim 5-prompt `Inkling-2-Mini` prose & DSpark Tree-5 receipts across all 6 tiers (including `EUQ-iMix-TURBO` 12 GB Tier).
+- [`docs/EUQ_V2_IMIX_RESULTS.md`](docs/EUQ_V2_IMIX_RESULTS.md): Algorithmic derivation, synthetic A1–A4 outlier regimes, real-weight matrix benchmarks, and convex-hull knapsack allocator receipts.
+- [`docs/FORMAT_CATALOG.md`](docs/FORMAT_CATALOG.md): Byte-level `.eukc v1` container, codec, codebook, and 81-theorem Lean specification.
+- [`docs/BENCHMARK_LEDGER.md`](docs/BENCHMARK_LEDGER.md): Verbatim silicon receipts across RTX 3090, Apple M3 Ultra, B200, H100, and RTX PRO 6000.
+- [`docs/ANNOUNCEMENT_DRAFT.md`](docs/ANNOUNCEMENT_DRAFT.md): Internal release blog & social thread draft (draft-only).
+- [`docs/ROADMAP_AND_IDEAS.md`](docs/ROADMAP_AND_IDEAS.md): Active research roadmap and runtime plugin tracks.

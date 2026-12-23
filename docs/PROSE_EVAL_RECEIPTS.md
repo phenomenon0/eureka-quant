@@ -13,13 +13,14 @@ and 64-position softcap-30 logit KL divergence vs `SQ-20` baseline on real `Inkl
 | **EUQ-LoopMix-BALANCED** | 12.48 | 5/5 | 5/5 | 0 / 0 | 0 | 147.5 | 163.7 | 2/5 | 41.9% | 0.26762 | 89.06% (57/64) |
 | **EUQ-LoopMix-TURBO** | 10.86 | 5/5 | 5/5 | 0 / 0 | 0 | 153.7 | 166.0 | 2/5 | 11.9% | 0.42684 | 79.69% (51/64) |
 | **EUQ-iMix-BALANCED** | 12.48 | 5/5 | 5/5 | 0 / 0 | 0 | 144.2 | 154.2 | 1/5 | 24.3% | 0.25622 | 89.06% (57/64) |
+| **EUQ-iMix-TURBO (12GB Tier)** | 10.86 | 5/5 | 5/5 | 0 / 0 | 0 | 156.7 | 180.8 | 1/5 | 21.8% | 0.34686 | 87.50% (56/64) |
 
 ## Methodology & Diagnostic Notes
 
 - **Prompting:** Exact native Inkling-2-Mini chat template (`Thinking effort level: 0`, greedy `temp=0`, `max_tokens=192`).
 - **Coherence Gate:** Requires `0` UTF-8 replacement chars (`U+FFFD`), `0` non-whitespace control chars, `0` n-gram repetition loops, and `>=25` coherent words per response, plus prompt-specific factual, exact-arithmetic (`108 loaves`), and Python `ast.parse()` checks.
 - **DSpark Tree-5 Parity Note:** Occasional token flips between `plain_b1` (`M=1` GEMV) and `dspark_tree5` (`M=5` batched verify) occur on near-tie logits due to FP16/FMA reduction order (observed even on `SQ-20`: 3/5 exact prefix-to-end match, 5/5 coherent). On deterministic math/code trajectories, Tree-5 achieves `224–232 tok/s` (`alpha=3.03–3.35`).
-- **Quality Tier Finding:** Across all 5 evaluated cartridges (4 baselines + `EUQ-iMix-BALANCED`), **all 25/25 plain B=1 and 25/25 Tree-5 generations are coherent, grammatical, and task-accurate (5/5)**. Among uncalibrated baselines, `BALANCED` (`12.48 GiB`) achieves the lowest KL (`0.26762`, `89.06%` Top-1, 105/105 bit-exact math match, 161-token exact code prefix vs `SQ-20`), while `TURBO` (`10.86 GiB`, `3.41 bpw`) shows more stylistic paraphrasing (`KL=0.42684`, `11.9%` token match) yet remains 5/5 coherent and accurate (`5/5 eos`). Adding real-activation `EUQ-iMix` (`EUQ-iMix-BALANCED`, identical `12.48 GiB` / `3.94 bpw`, zero kernel changes) lowers 64-position mean KL further to **`0.25622`** (`-4.3%` vs uncalibrated `BALANCED`, `-23.1%` vs larger `QUALITY`) while matching the highest Top-1 agreement (`89.06%`, 57/64) and `5/5` task accuracy.
+- **Quality Tier Finding:** Across all 6 evaluated cartridges (4 baselines + `EUQ-iMix-BALANCED` + `EUQ-iMix-TURBO` 12 GB Tier), **all 30/30 plain B=1 and 30/30 Tree-5 generations are coherent, grammatical, and task-accurate (5/5)**. Adding real-activation `EUQ-iMix` (`EUQ-iMix-BALANCED`, `12.48 GiB`, `3.94 bpw`, zero kernel change) lowers 64-position mean KL to `0.25622` (`-4.3%` vs uncalibrated `BALANCED` `0.26762`, `-23.1%` vs larger `QUALITY` `0.33317`) while matching the highest Top-1 agreement (`89.06%`, 57/64). At the **12 GB Card Tier** (`10.86 GiB`, `3.41 bpw`), `EUQ-iMix-TURBO` cuts KL by `-18.7%` (`0.42684 -> 0.34686`), raises Top-1 by `+7.81 pp` (`79.69% -> 87.50%`, surpassing larger uncalibrated `QUALITY` `82.81%`), doubles greedy token agreement vs `SQ-20` (`11.9% -> 21.8%`), and runs at `156.7 tok/s` B=1 / `180.8 tok/s` Tree-5.
 
 ## Per-Prompt Audit & Verbatim Prose Outputs
 
@@ -34,6 +35,7 @@ and 64-position softcap-30 logit KL divergence vs `SQ-20` baseline on real `Inkl
 | **EUQ-LoopMix-BALANCED** | 159 | `eos` | PASS | PASS (bw=True compute=True weights=True) | 0 | no | 150.3 | 150.5 (159/159) | prefix=10, 20/159 (12.6%) |
 | **EUQ-LoopMix-TURBO** | 135 | `eos` | PASS | PASS (bw=True compute=True weights=True) | 0 | no | 153.9 | 149.1 (10/135) | prefix=15, 17/144 (11.8%) |
 | **EUQ-iMix-BALANCED** | 140 | `eos` | PASS | PASS (bw=True compute=True weights=True) | 0 | no | 148.0 | 132.7 (70/192) | prefix=10, 15/144 (10.4%) |
+| **EUQ-iMix-TURBO (12GB Tier)** | 147 | `eos` | PASS | PASS (bw=True compute=True weights=True) | 0 | no | 156.0 | 156.7 (147/147) | prefix=32, 37/147 (25.2%) |
 
 #### SQ-20 (Baseline) — Verbatim Output (144 tokens, `eos`)
 
@@ -65,6 +67,12 @@ Single-user autoregressive LLM decoding is memory-bandwidth-bound because each g
 Single-user autoregressive LLM decoding is typically memory-bandwidth-bound rather than compute-bound because each generated token requires reading the full model weights from GPU memory, while the arithmetic performed per token is relatively small. In autoregressive decoding, the model processes one token at a time, so the batch size is effectively one and the GPU cannot amortize weight reads across many requests. The dominant cost is moving parameters and KV-cache data from memory into the compute units, not executing matrix multiplications. As a result, even high-throughput GPUs spend much of their time waiting for data, making memory bandwidth the limiting factor for latency and throughput in single-user inference.
 ```
 
+#### EUQ-iMix-TURBO (12GB Tier) — Verbatim Output (147 tokens, `eos`)
+
+```text
+Single-user autoregressive LLM decoding is memory-bandwidth-bound rather than compute-bound because each generated token requires reading the model’s weights and KV-cache state from memory, while the arithmetic performed per token is relatively small. In a single-user setting, there is little batching or parallelism to amortize weight-fetch costs, so the GPU spends most of its time moving data rather than doing useful floating-point work. As a result, throughput is limited by how quickly memory can supply weights and activations, not by the GPU’s peak FLOPS. This is why decoding latency is often dominated by memory traffic and why larger models or longer contexts can become especially bandwidth-sensitive.
+```
+
 ### Prompt 2: Narrative / Creative Prose (`p2_narrative_midnight_flight`)
 
 > **User Prompt:** Write a short, vivid scene about an engineer debugging a faint telemetry signal on a rainy midnight flight.
@@ -76,6 +84,7 @@ Single-user autoregressive LLM decoding is typically memory-bandwidth-bound rath
 | **EUQ-LoopMix-BALANCED** | 192 | `max_tokens` | PASS | PASS (setting=True signal=True) | 0 | no | 147.2 | 109.6 (46/192) | prefix=1, 2/192 (1.0%) |
 | **EUQ-LoopMix-TURBO** | 131 | `eos` | PASS | PASS (setting=True signal=True) | 0 | no | 157.0 | 119.4 (72/156) | prefix=2, 12/173 (6.9%) |
 | **EUQ-iMix-BALANCED** | 192 | `max_tokens` | PASS | PASS (setting=True signal=True) | 0 | no | 146.0 | 120.1 (123/192) | prefix=1, 7/192 (3.6%) |
+| **EUQ-iMix-TURBO (12GB Tier)** | 192 | `max_tokens` | PASS | PASS (setting=True signal=True) | 0 | no | 156.0 | 145.7 (66/192) | prefix=2, 15/192 (7.8%) |
 
 #### SQ-20 (Baseline) — Verbatim Output (173 tokens, `eos`)
 
@@ -123,6 +132,16 @@ She leaned closer to the console, her breath fogging the screen. The telemetry s
 Outside, the storm roared, but inside, the engineer’s hands moved with quiet certainty, turning the noise into a pattern. The faint light on the screen pulse
 ```
 
+#### EUQ-iMix-TURBO (12GB Tier) — Verbatim Output (192 tokens, `max_tokens`)
+
+```text
+The rain hammered the cabin glass like a frantic drumbeat, blurring the runway lights into smeared amber streaks. Mara, the engineer, leaned over the console, her breath fogging the cold glass. The telemetry signal—a faint, stuttering pulse from the satellite array—was barely a whisper in the static.
+
+She traced the waveform with a gloved finger, her eyes darting between the oscilloscope and the flickering data stream. The signal stuttered, then vanished, leaving only a ghost of noise. Her fingers twitched, adjusting a dial with surgical precision, trying to isolate the ghost in the static. The cabin hummed, but the silence felt heavier than the storm outside.
+
+She didn’t just listen; she listened for the rhythm beneath the noise, a faint, persistent pulse
+```
+
 ### Prompt 3: Historical / Factual Prose (`p3_historical_turing_1936`)
 
 > **User Prompt:** Write a brief essay explaining why Alan Turing's 1936 paper 'On Computable Numbers' mattered for the birth of modern computing.
@@ -134,6 +153,7 @@ Outside, the storm roared, but inside, the engineer’s hands moved with quiet c
 | **EUQ-LoopMix-BALANCED** | 192 | `max_tokens` | PASS | PASS (turing=True machine=True computability=True) | 0 | no | 146.2 | 123.8 (192/192) | prefix=9, 13/192 (6.8%) |
 | **EUQ-LoopMix-TURBO** | 146 | `eos` | PASS | PASS (turing=True machine=True computability=True) | 0 | no | 156.9 | 151.2 (146/146) | prefix=9, 22/192 (11.5%) |
 | **EUQ-iMix-BALANCED** | 191 | `eos` | PASS | PASS (turing=True machine=True computability=True) | 0 | no | 143.1 | 124.4 (31/192) | prefix=9, 23/192 (12.0%) |
+| **EUQ-iMix-TURBO (12GB Tier)** | 159 | `eos` | PASS | PASS (turing=True machine=True computability=True) | 0 | no | 158.5 | 150.7 (149/162) | prefix=9, 27/192 (14.1%) |
 
 #### SQ-20 (Baseline) — Verbatim Output (192 tokens, `max_tokens`)
 
@@ -181,6 +201,14 @@ This mattered for the birth of modern computing because it shifted the field fro
 In short, the paper turned computation into a rigorous subject. It provided the conceptual language for algorithms, programs, and machines, making modern computing possible as a discipline rather than just a collection of tools.
 ```
 
+#### EUQ-iMix-TURBO (12GB Tier) — Verbatim Output (159 tokens, `eos`)
+
+```text
+Alan Turing’s 1936 paper, “On Computable Numbers,” mattered because it gave mathematics a precise way to define what it means for a problem to be computable. Before Turing, “computable” was often used informally, but his work introduced a formal model of computation—the Turing machine—that could describe what a machine could do in principle.
+
+This mattered for the birth of modern computing because it separated the idea of computation from any particular physical device. Turing showed that some problems are solvable by a general procedure, while others are not. That insight became foundational for computer science, logic, and artificial intelligence. In short, the paper turned “computation” into a rigorous mathematical concept, making the modern computer a natural extension of that idea.
+```
+
 ### Prompt 4: Step-by-Step Math / Reasoning Prose (`p4_math_bakery_word_problem`)
 
 > **User Prompt:** A bakery bakes 160 loaves of bread in the morning. It sells 3/8 of them before noon, then bakes 44 more loaves in the afternoon, and sells 25% of all available loaves before closing. How many loaves are left at the end of the day? Show your steps clearly and state the final answer.
@@ -192,6 +220,7 @@ In short, the paper turned computation into a rigorous subject. It provided the 
 | **EUQ-LoopMix-BALANCED** | 105 | `eos` | PASS | PASS (ans_108=True steps_60_100_144_36=True) | 0 | no | 145.9 | 232.4 (102/105) | prefix=105, 105/105 (100.0%) |
 | **EUQ-LoopMix-TURBO** | 89 | `eos` | PASS | PASS (ans_108=True steps_60_100_144_36=True) | 0 | no | 149.7 | 223.9 (89/89) | prefix=6, 28/105 (26.7%) |
 | **EUQ-iMix-BALANCED** | 95 | `eos` | PASS | PASS (ans_108=True steps_60_100_144_36=True) | 0 | no | 141.8 | 205.0 (95/95) | prefix=22, 22/105 (21.0%) |
+| **EUQ-iMix-TURBO (12GB Tier)** | 89 | `eos` | PASS | PASS (ans_108=True steps_60_100_144_36=True) | 0 | no | 157.0 | 245.2 (24/90) | prefix=6, 28/105 (26.7%) |
 
 #### SQ-20 (Baseline) — Verbatim Output (105 tokens, `eos`)
 
@@ -278,6 +307,19 @@ Left at end of day: 144 − 36 = 108
 Final answer: 108 loaves
 ```
 
+#### EUQ-iMix-TURBO (12GB Tier) — Verbatim Output (89 tokens, `eos`)
+
+```text
+Morning loaves: 160
+Sold before noon: 3/8 × 160 = 60
+Remaining before afternoon: 160 − 60 = 100
+Afternoon loaves added: 100 + 44 = 144
+Sold in afternoon: 25% × 144 = 36
+Remaining at end of day: 144 − 36 = 108
+
+Final answer: 108 loaves.
+```
+
 ### Prompt 5: Clean Code + Explanation (`p5_code_merge_intervals`)
 
 > **User Prompt:** Write a short, clean Python function merge_intervals(intervals) that merges overlapping [start, end] intervals, followed by a brief prose explanation of its time and space complexity.
@@ -289,6 +331,7 @@ Final answer: 108 loaves
 | **EUQ-LoopMix-BALANCED** | 185 | `eos` | PASS | PASS (def=True sort=True ast_ok=True O_nlogn=True) | 0 | no | 147.7 | 202.4 (132/192) | prefix=161, 165/185 (89.2%) |
 | **EUQ-LoopMix-TURBO** | 180 | `eos` | PASS | PASS (def=True sort=True ast_ok=True O_nlogn=True) | 0 | no | 150.8 | 186.2 (167/181) | prefix=0, 5/185 (2.7%) |
 | **EUQ-iMix-BALANCED** | 186 | `eos` | PASS | PASS (def=True sort=True ast_ok=True O_nlogn=True) | 0 | no | 142.0 | 188.8 (139/186) | prefix=139, 139/186 (74.7%) |
+| **EUQ-iMix-TURBO (12GB Tier)** | 189 | `eos` | PASS | PASS (def=True sort=True ast_ok=True O_nlogn=True) | 0 | no | 156.2 | 205.5 (126/189) | prefix=61, 67/189 (35.4%) |
 
 #### SQ-20 (Baseline) — Verbatim Output (185 tokens, `eos`)
 
@@ -385,4 +428,22 @@ def merge_intervals(intervals):
 
 Time complexity: O(n log n) due to sorting, where n is the number of intervals. After sorting, the merge pass is O(n).
 Space complexity: O(n) for the output list (and sorting overhead, depending on implementation).
+```
+
+#### EUQ-iMix-TURBO (12GB Tier) — Verbatim Output (189 tokens, `eos`)
+
+```text
+def merge_intervals(intervals):
+    if not intervals:
+        return []
+    intervals.sort(key=lambda x: x[0])
+    merged = [intervals[0]]
+    for start, end in intervals[1:]:
+        if start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+This function sorts the intervals by their start time, then scans them once, merging any interval that overlaps the current last interval. Time complexity is O(n log n) due to sorting, plus O(n) for the scan. Space complexity is O(n) for the output list (and sorting overhead).
 ```

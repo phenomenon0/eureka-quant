@@ -1,13 +1,13 @@
 # Eureka Quant — Silicon Benchmark Ledger & Receipts
 
-Every number in this ledger comes verbatim from a real-hardware run with its exact source receipt, commit SHA, hardware configuration, and measurement protocol. Zero interpolated or fabricated rows.
+Every number in this ledger comes verbatim from a real-hardware run with its exact source artifact, commit SHA, hardware configuration, and measurement protocol. Zero interpolated or fabricated rows.
 
 ---
 
-## 1. NVIDIA RTX 3090 (SM86, 24 GB GDDR6X) — Real Inkling-2-Mini Weights
+## 1. NVIDIA RTX 3090 (SM86, 24 GB GDDR6X) — Real `Inkling-2-Mini` Weights
 
-- **Receipt:** `fedora:/var/tmp/ink-peak-receipts/peak_results.json` & `repack_quality.log` (3-rep median across 5 real prompts: `code_128`, `math_128`, `prose_128`, `code_long_256`, `code_binsearch_128`; baseline `Inkling-2-Mini-SQ-20.strata`, `18.0180 GiB`).
-- **Architecture:** Inkling-2-Mini (24 physical layers, 48 visits/token via `3×` looped core `L6..17`, 128 MoE experts / top-8 active, `V = 201k` vocab).
+- **Artifact:** `peak_results.json` & `repack_quality.log` (3-rep median across 5 real prompts: `code_128`, `math_128`, `prose_128`, `code_long_256`, `code_binsearch_128`; baseline `Inkling-2-Mini-SQ-20.strata`, `18.0180 GiB`), plus 6-tier verbatim prose & 64-pos KL receipts in [`docs/PROSE_EVAL_RECEIPTS.md`](PROSE_EVAL_RECEIPTS.md).
+- **Architecture:** `Inkling-2-Mini` (24 physical layers, 48 visits/token via `3×` looped core `L6..17`, 128 MoE experts / top-8 active, `V = 201k` vocab).
 
 ### 1.1 Cartridge Size, Weight Quality & End-to-End Logit Quality (`n_pos = 64` vs `SQ-20`)
 
@@ -27,16 +27,27 @@ Every number in this ledger comes verbatim from a real-hardware run with its exa
 | **`BALANCED`** *(sweet spot)* | `158.32` (`6.316 ms`) | `149.91` | **`187.90`** (`2.780`, peak `215.84`) | `182.04` (`2.656`, peak `213.56`) | `181.69` (`3.102`) | `62.03` (`1.091`) — *pruned* |
 | **`TURBO`** | `162.71` (`6.146 ms`) | `155.38` | **`195.34`** (`2.772`, peak `224.70`) | `191.56` (`2.675`, peak `216.43`) | `183.69` (`3.002`) | `66.87` (`1.124`) — *pruned* |
 
+### 1.3 Real-Activation `EUQ-iMix` 5-Prompt Prose & 64-Position Softcap-30 KL Receipts (RTX 3090)
+
+| Cartridge (Tier) | Size (GiB) | Avg bpw | Coherent / Tasks | Plain B=1 (tok/s) | Tree-5 (tok/s) | 64-pos Mean KL | 64-pos Top-1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`SQ-20` (Baseline)** | `18.02` | — | `5/5` / `5/5` | `96.8` | `113.2` | `0.00000` | `100.00%` (64/64) |
+| `EUQ-LoopMix-QUALITY` (uncalib) | `12.61` | `3.96` | `5/5` / `5/5` | `146.0` | `154.6` | `0.33317` | `82.81%` (53/64) |
+| `EUQ-LoopMix-BALANCED` (uncalib) | `12.48` | `3.94` | `5/5` / `5/5` | `147.5` | `163.7` | `0.26762` | `89.06%` (57/64) |
+| **`EUQ-iMix-BALANCED` (Tier 1)** | **`12.48`** | **`3.94`** | **`5/5` / `5/5`** | **`144.2`** | **`154.2`** | **`0.25622`** | **`89.06%` (57/64)** |
+| `EUQ-LoopMix-TURBO` (uncalib) | `10.86` | `3.41` | `5/5` / `5/5` | `153.7` | `166.0` | `0.42684` | `79.69%` (51/64) |
+| **`EUQ-iMix-TURBO` (Tier 2 — 12 GB Card)** | **`10.86`** | **`3.41`** | **`5/5` / `5/5`** | **`156.7`** | **`180.8`** | **`0.34686`** | **`87.50%` (56/64)** |
+
 *Note:* `draft_4l_k4` (`α ≈ 1.09–1.12`, `60–67 tok/s`) fails the speculative break-even inequality `α * t_decode > t_draft + t_verify` and is automatically pruned by `effortless-eureka`'s Lean-certified `speculative_breakeven_ok()` gate.
 
 ---
 
 ## 2. Apple M3 Ultra (60-Core Metal 4.1 GPU, 96 GB Unified, 800 GB/s Peak)
 
-- **Host:** `brians-mac` (macOS 27.0 Build `26A428`, Xcode 27.3, Apple clang 21.0.0, `is_paravirtual = false`, exclusive `/tmp/m3u-gpu.lock`).
+- **Platform:** Apple M3 Ultra Mac Studio (macOS 27.0 Build `26A428`, Xcode 27.3, Apple clang 21.0.0, `is_paravirtual = false`, exclusive GPU lock).
 
-### 2.1 Inkling-2-Mini Full 48-Visit Cold-DRAM Suite (`eureka-engine` `0e8dd8d8`)
-- **Receipt:** `brians-mac:/tmp/eureka-mac-build/inkling-peak-mac/m3u_peak_v5_m41_receipt.json` (`74` PSOs, `1675/1675 PASS`, `0` fails, `0` NaNs, MTL4 vs MTL3 bit-exact `diff = 0`).
+### 2.1 `Inkling-2-Mini` Full 48-Visit Cold-DRAM Suite (`eureka-engine` `0e8dd8d8`)
+- **Artifact:** `m3u_peak_v5_m41_receipt.json` (`74` PSOs, `1675/1675 PASS`, `0` fails, `0` NaNs, MTL4 vs MTL3 bit-exact `diff = 0`).
 - **DSpark Tree-5 Draft Speedup (v4 → v5 SGMM):** `3.104 ms` wall / `2.493 ms` GPU → **`1.430 ms` wall / `1.125 ms` GPU** (**`2.17×` / `2.22×`**).
 - **Minsky 64-Slot Paged-SWA-CoW:** `100/100` GPU ShortConv4 bit-exact, **`98.44%` CoW memory savings** (`96 MiB` live vs `6144 MiB` virtual), `fork = 2.62 us`, `rollback = 0.17 us`.
 
@@ -50,10 +61,10 @@ Every number in this ledger comes verbatim from a real-hardware run with its exa
 | **`v5 TURBO` (MTL4 + SGMM)** | `2.101` | `14.74` / `13.34` | `67.82` / `74.94` | `30.54` / `30.29` | `38.68` / `38.08` | `65.51` / `64.80` |
 | **`v5 M3U-PEAK` (All-4b MTL4 + SGMM)** | `2.459` | **`13.25` / `11.88`** | **`75.46` / `84.17`** | **`27.22` / `26.93`** | **`34.19` / `33.79`** | **`55.44` / `55.12`** |
 
-*Key architectural takeaway:* On Apple M3 Ultra, **`v5 M3U-PEAK` (All-4-bit `LM4`/`H4`) beats `v5 TURBO` (`Q3H`/`Q25H`) by `+11.3%` in B=1 speed (`75.46` vs `67.82 tok/s`) AND `+12.2%` in M=5 verify (`27.22` vs `30.54 ms`) while carrying strictly higher precision**, because Apple AGX lacks CUDA's 1-instruction `prmt.b32` + `dp4a` for non-power-of-2 bit-unpack! Combining the measured `1.430 ms` wall / `1.125 ms` GPU DSpark draft + `27.220 ms` wall / `26.929 ms` GPU M=5 verify at `α = 2.54` (`QUALITY` `α = 2.599`) projects **`88.7` wall / `90.5` GPU** (up to `90.7` / `92.7`) eff tok/s (`~3.3×` vs Upstream `SQ-20` B=1).
+*Architectural takeaway:* On Apple M3 Ultra, **`v5 M3U-PEAK` (All-4-bit `EUQ-4`/`H4`) beats `v5 TURBO` (`EUQ-3`/`Q25H`) by `+11.3%` in B=1 speed (`75.46` vs `67.82 tok/s`) AND `+12.2%` in M=5 verify (`27.22` vs `30.54 ms`) while carrying strictly higher precision**, because Apple AGX lacks CUDA's 1-instruction `prmt.b32` + `dp4a` for non-power-of-2 bit-unpack. Combining the measured `1.430 ms` wall / `1.125 ms` GPU DSpark draft + `27.220 ms` wall / `26.929 ms` GPU M=5 verify at `α = 2.54` (`QUALITY` `α = 2.599`) projects **`88.7` wall / `90.5` GPU** (up to `90.7` / `92.7`) eff tok/s (`~3.3×` vs Upstream `SQ-20` B=1).
 
 ### 2.2 Standalone Quantized Micro-Kernels & Metal 4.1 MPP (`effortless-eureka` `e81ab6a7`)
-- **Receipt:** `effortless-eureka/telemetry/silicon_cost/rows.jsonl` (15-pair interleaved AB/BA vs `640b228`, FP64 parity verified).
+- **Artifact:** `effortless-eureka/telemetry/silicon_cost/rows.jsonl` (15-pair interleaved AB/BA vs `640b228`, FP64 parity verified).
 
 | Kernel / Format | Shape | Median (`us`) | Achieved BW / Compute | Paired AB/BA Gain | Max Err vs FP64 |
 |---|---|---:|---:|---:|---:|
@@ -75,7 +86,7 @@ Every number in this ledger comes verbatim from a real-hardware run with its exa
 All CUDA datacenter receipts run under 192 MiB L2 flush, 51-rep median, `0` `compute-sanitizer` memcheck errors:
 
 | Hardware | `Q8_SPLIT` M=1 (`4096²`) | `NVFP4` M=1 (`4096²`) | `Q4_K` M=7 (`4096²`) | `K8V4` Rotated Attn (`ctx=2048`) | Native Matrix ISA |
-|---|---:|---:|---:|---:|---:|
+|---|---:|---:|---:|---:|---|
 | **NVIDIA B200 (`SM100`)** | **`1452.42 GB/s`** (`12.29 us`) | **`460.96 GB/s`** (`20.54 us`) | `360.12 GB/s` (`26.62 us`) | `48.13 us` (`err=9.54e-7`) | `tcgen05` `73.91 TFLOP/s` (`232.45 us`) |
 | **NVIDIA H100 (`SM90a`)** | **`1236.65 GB/s`** (`14.43 us`) | **`431.39 GB/s`** (`21.95 us`) | `293.45 GB/s` (`32.67 us`) | `51.84 us` (`err=9.54e-7`) | `WGMMA` **`102.18 TFLOP/s`** (`168.13 us`) |
 | **RTX PRO 6000 (`SM120a`)** | **`671.15 GB/s`** (`26.59 us`) | **`369.92 GB/s`** (`25.60 us`) | `275.38 GB/s` (`34.82 us`) | `29.66 us` (`err=1.43e-6`) | `OMMA.SF` **`55.23 TFLOP/s`** (`38.88 us`) |
@@ -83,16 +94,31 @@ All CUDA datacenter receipts run under 192 MiB L2 flush, 51-rep median, `0` `com
 
 ---
 
-## 4. Honest Gaps & Comparison Notes vs. External SOTA
+## 4. Multi-Model Raw-BF16 Head-to-Head Receipts (`tools/bench_bf16_models.py`)
+
+Compiled C11 `libeuq_imix` codecs evaluated head-to-head against raw `BF16`, Stock `NVFP4-RTN` (`4.50 bpw`), and Published `NVFP4-4/6` (`4.50 bpw`) across four raw-BF16 architectures (strictly disjoint `32,768`-token `wikitext-2-raw-v1` train calibration vs full `285k–325k`-token test split, `160`-position KL/Top-1, `5 x 192` verbatim prose). Full breakdown in [`docs/MULTI_MODEL_BF16_BENCHMARK.md`](MULTI_MODEL_BF16_BENCHMARK.md).
+
+| Model (Hardware, Outliers) | Regime | `BF16` PPL (GiB) | `NVFP4-4/6` (`4.50`) | **`EUQ-NVFP4+` (`4.50`)** | **`EUQ-4` (`4.25`)** | **`EUQ-12G` / `EUQ-3`** |
+|---|---|---:|---|---|---|---|
+| **`Gemma-4-26B-A4B-it`** (M3 Ultra MPS, `44.6x`, `97.0%` LM) | W4A16 | `29.1076` (`48.07` VLM / `47.00` text) | KL `0.04785`, Top1 `93.75%`, `21.22 dB` (`15.29` VLM) | **KL `0.03167` (`-34%`), Top1 `97.50%`, `22.97 dB`** | **KL `0.03071` (`-36%`), Top1 `95.62%`, `22.86 dB`** (`14.58` VLM) | **`EUQ-12G` (`3.32` bpw, `10.85` text / `11.92` VLM): KL `0.05169`, Top1 `95.62%`** |
+| **`Mistral-7B-Instruct-v0.3`** (RTX 3090, `115.8x`, `96.3%`) | W4A16 | `7.5772` (`13.50`) | `7.9621` (`+0.385`), KL `0.01981` | **`7.6727` (`+0.096`, `4.03x` less), KL `0.01240`** | **`7.6555` (`+0.078`, `4.92x` less), Top1 `97.50%`** (`3.95` GiB) | `EUQ-3` (`3.25`, `3.14` GiB): `8.0253` (`+0.448`), P4 math PASS |
+| **`Mistral-7B-Instruct-v0.3`** | **W4A4** | `7.5772` | `8.0834` (`+0.506`), KL `0.04441` | **`7.7597` (`+0.183`, beats W4A16 `4/6`), KL `0.02461` (`-45%`)** | — | — |
+| **`OLMoE-1B-7B`** (RTX 3090, `20.8x`, `97.0%` 64-exp) | W4A16 | `9.9465` (`12.89`) | `10.3304` (`+0.384`), KL `0.01670` | **`10.1934` (`+0.247`), KL `0.01164`** | **`10.1974` (`+0.251`), KL `0.01098`, Top1 `95.00%`** (`3.71` GiB) | `EUQ-3` (`3.25`, `2.93` GiB): `11.2482` (`+1.302`) |
+| **`OLMoE-1B-7B`** | **W4A4** | `9.9465` | `10.6436` (`+0.697`), KL `0.03323` | **`10.4424` (`+0.496`), KL `0.01935` (`-42%`)** | — | — |
+| **`Qwen3.5-4B`** (RTX 3090, `53.5x`, `84.9%` LM) | W4A16 | `11.9308` (`8.46`) | `12.2187` (`+0.288`), KL `0.03330` | **`12.2163` (`+0.286`), KL `0.02367` (`-29%`)** | `12.2530` (`+0.322`), **KL `0.02789` (`-16%`)** (`3.57` GiB) | `EUQ-3` (`3.25`, `3.16` GiB): `13.9110` (`+1.980`) |
+| **`Qwen3.5-4B`** | **W4A4** | `11.9308` | `12.7028` (`+0.772`), KL `0.06109` | **`12.5843` (`+0.654`, beats W4A16 RTN), KL `0.04785` (`-22%`)** | — | — |
+
+---
+
+## 5. Honest Gaps & Comparison Notes vs. External SOTA
 
 We deliberately report what is **not** yet closed so engineering effort stays focused on real bottlenecks:
 
-1. **Weight-only calibration vs. `llama.cpp imatrix` (`IQ4_XS` / `IQ3_M`):**
-   - Today's `EUQ-LoopMix BALANCED` (`20.02 dB` SQNR, `KL = 0.215`, `top1 = 90.62%`) uses **zero activation calibration data** (pure FWHT + Lloyd-Max). Activation-weighted `imatrix` quantization typically achieves `2–3×` lower KL at equal bpw. **Track Q1 (`EUQ-iMix`)** directly closes this gap with zero runtime kernel overhead.
-2. **Sub-3-bpw scalar vs. `QTIP` / `QuIP#` (`E8P` / trellis):**
-   - `Q25H` (`2.75 bpw`) decodes fast on CUDA (`1-instr prmt.b32`) but loses quality (`KL = 0.302` on `TURBO`) compared to 2–8D lattice/trellis quantizers (`QTIP`, `QuIP#`) that exploit multi-coordinate sphere packing. **Track Q3 (`EUQ-E8` / `D4`)** targets register-resident structured lattices.
-3. **Apple Silicon end-to-end vs. `MLX`:**
-   - Single-kernel M3 Ultra bandwidth is already at hardware roofline (`715–751 GB/s` = `89–94%` of 800 GB/s on `Q8_SPLIT`, `17.4–19.0 TFLOP/s` on Metal 4.1 MPP).
-   - On Inkling-2-Mini's 48-visit looped MoE pass (`2.46 GB/tok`), M3 Ultra `v5 M3U-PEAK` achieves `75.46` wall / `84.17` GPU tok/s B=1 (`~207 GB/s` sustained MoE effective BW across 48 visits with small routed experts + 201k unembed) and `88.7` wall / `90.5` GPU projected Tree-5 (`α=2.54`) — measured on realistic cold-DRAM synthetic tensors matching Inkling's exact geometry (`bench_inkling_peak_metal.mm`); full end-to-end real-weight `.eukc` inference on M3 Ultra (matching the RTX 3090 real-weight run above) is scheduled once `EUQ-iMix` (`Track Q1`) lands so we benchmark both quality and speed on real weights in one pass.
-4. **Hardware-divergent sub-4b efficiency:**
-   - Never assume a sub-4b format that wins on CUDA (`Q3H`/`Q25H`) wins on Apple Silicon! Always verify via paired AB/BA micro-benchmarks and let the hardware-adaptive planner (**Track Q2**) pick `M3U-PEAK` on AGX vs `LoopMix` on CUDA.
+1. **Blackwell `W4A4` Online Activation Fusion (Bucket 1 vs Bucket 2):**
+   - `tools/euq_convert.py --rotation none` emits standard `compressed-tensors` `nvfp4-pack-quantized` weights loadable on unmodified `vLLM` / `SGLang` / `TensorRT-LLM` today (capturing our exact 16-tick `UE4M3FN` scale search). Capturing the full `--rotation hadamard16` `W4A4` gains (`-22%` to `-45%` KL) in production Blackwell `OMMA.SF`/`tcgen05` kernels requires fusing a tiny online `Block-FWHT-16` epilogue into `scaled_fp4_quant` (**Track Q5**).
+2. **Sub-3-bpw Scalar vs. `QTIP` / `QuIP#` (`E8P` / trellis):**
+   - `EUQ-3` (`3.25 bpw`) works cleanly inside `EUQ-12G` MoE experts (`Gemma-4-26B` `10.85 GiB`, `Inkling-2-Mini` `10.86 GiB`) and 7B dense `Mistral-7B`, but scalar sub-3-bpw (`Q25H`) trails 2–8D lattice/trellis quantizers (`QTIP`, `QuIP#`). **Track Q3 (`EUQ-E8` / `D4`)** targets register-resident structured lattices.
+3. **Apple Silicon Real-Weight Native Engine Run:**
+   - Single-kernel M3 Ultra bandwidth is already at hardware roofline (`715–751 GB/s` = `89–94%` of `800 GB/s` on `Q8_SPLIT`, `17.4–19.0 TFLOP/s` on Metal 4.1 MPP), and `Gemma-4-26B-A4B-it` (`48.07 GiB` raw BF16) was benchmarked live on M3 Ultra (`24.48B` quantized in `< 2 min`). Full end-to-end real-weight `.eukc` `Inkling-2-Mini` inference on M3 Ultra (complementing the synthetic-tensor cold-DRAM `v5 M3U-PEAK` suite above) remains queued for runtime integration.
+4. **Hardware-Divergent Sub-4b Efficiency:**
+   - Never assume a sub-4b format that wins on CUDA (`EUQ-3`/`Q25H`) wins on Apple Silicon; always rely on paired AB/BA micro-benchmarks and let `euq_planner` (**Track Q2**) select all-4-bit `M3U-PEAK` (`EUQ-4`) on Apple AGX vs `LoopMix`/`EUQ-12G` on CUDA.
