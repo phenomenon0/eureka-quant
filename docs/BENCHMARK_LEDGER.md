@@ -1,6 +1,6 @@
 # Eureka Quant — Silicon Benchmark Ledger & Receipts
 
-Every number in this ledger comes verbatim from a real-hardware run with its exact source artifact, commit SHA, hardware configuration, and measurement protocol. Synthetic-tensor cold-DRAM micro-suites, live `vLLM` serving runs, and real-weight native inference runs are strictly separated.
+Every number in this ledger comes from a real-hardware run with its source receipt, hardware configuration, and measurement protocol (commit SHAs recorded where pinned by the receipt). Synthetic-tensor cold-DRAM micro-suites, live `vLLM` serving runs, and real-weight native inference runs are strictly separated.
 
 ---
 
@@ -43,14 +43,14 @@ Every number in this ledger comes verbatim from a real-hardware run with its exa
 | Schema & Fused-Scale Warnings | `0` | **`0`** | `0` `w1/w3` mismatch warnings; `--w4a4` also schema-validated |
 | Model GPU Memory (`gpu_model_runner`) | `12.89 GiB` | **`3.90 GiB`** | **`3.31×` smaller** |
 | Model Weight Load Time | `190.22 s` (`207.37 s` init) | **`44.09 s`** (`73.67 s` init) | **`4.31×` faster load** |
-| Batched Generation (`5 × 512 = 2,560` tok) | `435.86 tok/s` (`5.87 s`) | **`1,076.16 tok/s`** (`2.38 s`) | **`2.47×` live serving speedup** |
-| Live WikiText-2 Test PPL (`16,352` tok) | `10.3696` | **`10.7122`** (`ΔPPL = +0.3426`) | **`91.21%` exact Top-1 (`14,914/16,352`)** |
+| Single Batched `llm.generate()` (`5 × 512 = 2,560` tok, incl. prompt) | `435.86 tok/s` (`5.87 s`) | **`1,076.16 tok/s`** (`2.38 s`) | **`2.47×` batched serving throughput** |
+| Live WikiText-2 Test PPL (`16,352` tok) | `10.3696` | **`10.7122`** (`ΔPPL = +0.3426`) | **`91.21%` exact Top-1 (`14,914/16,352`; `1,438` diffs vs BF16)** |
 
 ---
 
 ## 3. Flagship Raw-`BF16` Evaluation (`google/gemma-4-26B-A4B-it`, Apple M3 Ultra)
 
-- **Artifact:** `v21_gemma4_26b_a4b_it.json` (Apple M3 Ultra 96 GB unified, 28-core POSIX `pthread` `libeuq_imix.dylib` + MPS; disjoint `train.txt` fit `329.66 s`, `validation.txt` common SQNR `149.89 s`, full `291,270`-token framed `test.txt`, `512`-tok executed tasks; startup self-tests `126/126` E4M3FN midpoints, `137.28–144.61 dB` W4A4 C11-vs-MPS oracle, `0` exporter-vs-benchmark diffs).
+- **Artifact:** `v21_gemma4_26b_a4b_it.json` (Apple M3 Ultra 96 GB unified, 28-core POSIX `pthread` `libeuq_imix.dylib` + MPS; disjoint `train.txt` fit `329.66 s`, `validation.txt` common SQNR `149.89 s`, full `291,270`-token framed `test.txt`, `512`-tok task checks; startup self-tests `126/126` E4M3FN midpoints, `137.28–144.61 dB` dynamic W4A4 C11-vs-MPS oracle, `0` C-interface batch-vs-scalar diffs on the `48×128` self-test; real serialized HF round-trip & padded `48×17` H16 verified `0` diffs in regression tests).
 
 | Method | Payload bpw | Total / Text GiB | Quant (s) | Common `valSQNR` (dB) | Common `uSQNR` (dB) | Framed WT2 PPL | Entropy `H` | WT2 `2,044`-pos KL (`Top-1`) | Prose `160`-pos KL (`Top-1`) | Surf / Task / EOS |
 |---|---:|---:|---:|---:|---:|---:|---:|---|---|---|

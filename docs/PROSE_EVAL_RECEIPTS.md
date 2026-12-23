@@ -19,10 +19,10 @@ measured via per-PID `nvidia-smi` + device load delta.
 
 ## 12 GB GPU Exclusive VRAM Audit (`EUQ-iMix-TURBO`, `10.86 GiB` cartridge)
 
-| Context | Mode | Exclusive PID VRAM (After Load) | Exclusive PID VRAM (After Plain B=1) | Exclusive PID VRAM (+DSpark Tree-5) | Device Load Delta | Fits 12.0 GiB? |
+| Context | Mode | Exclusive PID VRAM (After Load) | Exclusive PID VRAM (After Plain B=1) | Exclusive PID VRAM (+DSpark Tree-5) | Device Load Delta | Process VRAM < 12.0 GiB? |
 |---:|---|---:|---:|---:|---:|---|
-| 4096 | Plain B=1 / +DSpark | 11.83 GiB | 11.84 GiB | 12.22 GiB | 11.84 GiB | YES (plain); NO (+DSpark >12 GiB) |
-| 2048 | Plain B=1 / +DSpark | 11.77 GiB | 11.78 GiB | 12.13 GiB | 11.78 GiB | YES (plain); NO (+DSpark >12 GiB) |
+| 4096 | Plain B=1 / +DSpark | 11.83 GiB | 11.84 GiB | 12.22 GiB | 11.84 GiB | Proc <12 GiB plain (dev post-load 12.08 GiB; phys 12 GB boot queued); NO (+DSpark >12 GiB) |
+| 2048 | Plain B=1 / +DSpark | 11.77 GiB | 11.78 GiB | 12.13 GiB | 11.78 GiB | Proc <12 GiB plain (dev post-load 12.02 GiB; phys 12 GB boot queued); NO (+DSpark >12 GiB) |
 
 ## Balanced Per-Prompt Logit Fidelity (32 Fresh-Context Next-Token Positions Each)
 

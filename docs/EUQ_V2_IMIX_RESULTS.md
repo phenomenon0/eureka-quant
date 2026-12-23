@@ -8,8 +8,9 @@ Technical design, head-to-head synthetic & real-weight benchmarks, and end-to-en
 ## 1. Algorithmic Overview
 
 `EUQ v2` introduces three composable components in pure C11 (`include/euq_imix.h`, `src/euq_imix.c`,
-`include/euq_planner.h`, `src/euq_planner.c`) with **zero `.eukc v1` wire-format changes** and
-**zero decode-kernel slowdown for drop-in `.eukc v1` `iMix` packers** (Blackwell online `FWHT` `W4A4` serving latency remains unmeasured — see Section 5):
+`include/euq_planner.h`, `src/euq_planner.c`) with **zero `.eukc v1` wire-format changes** — offline
+repacking preserves the existing `.eukc v1` decode format with no additional online transform
+(Blackwell online `FWHT` `W4A4` serving latency remains unmeasured — see Section 5):
 
 1. **`EUQ-NVFP4+` (`4.50 bpw`, Blackwell `OMMA.SF` / `FP4 E2M1 + UE4M3FN` wire-compatible):**
    - Computes per-input-channel activation RMS $d_j = \sqrt{\mathbb{E}[x_j^2]}$ from calibration
@@ -39,7 +40,9 @@ Technical design, head-to-head synthetic & real-weight benchmarks, and end-to-en
    - Applies the same `iMix` channel scaling + Block-FWHT-{64,128} + `iMix-CD` (including pair-zone
      joint `INNER`/`OUTER` coordinate descent for `Q25H`), then emits bit-exact `.eukc v1` split planes.
    - Unchanged `euq_llm_gemv_q8`, CUDA `sm_86` `prmt.b32`/`IMMA`, and Metal 4.1 `SGMM` kernels execute
-     at **identical bytes/token and identical tok/s**.
+     the same `.eukc v1` byte layout without an extra online transform (single-run Inkling v2.1 plain
+     throughput `171.1` vs `172.9 tok/s`, `-1.06%`, within single-run variance; paired timing
+     equivalence unmeasured).
    - Integrated directly into `euq_inkling_repack` via `--imatrix <file.eimx> [--imix-cd N] [--imix-alpha F]`
      (with optional exact algebraic SmoothQuant absorption into `F32` RMSNorm weights + verbatim small
      projections, and ridge-regularized $u_{\text{reg}} = \min(u_{\text{eff}}, 16\bar{u}) + 0.25\bar{u}$
@@ -53,9 +56,9 @@ Technical design, head-to-head synthetic & real-weight benchmarks, and end-to-en
        mixed `LM4`/`H4`/`Q3H`/`Q25H` (`3.94 bpw`, `sub4_layers=20`).
      - `EUQ_HW_CUDA_BLACKWELL`: selects `EUQ-NVFP4+` (`4.50 bpw`) for `M >= 4` prefill/batch
        `OMMA.SF` / `tcgen05` and `EUQ-iMix-LM4` (`4.25 bpw`) for `B=1` bandwidth-bound decode.
-   - `euq_knapsack_allocate`: exact lower convex-hull marginal-gain-per-byte multiple-choice knapsack
-     plus residual-budget refinement, weighting looped-core layers by `visits_per_tok` and failing
-     closed on infeasible budgets or non-finite inputs.
+   - `euq_knapsack_allocate`: convex-hull greedy marginal-gain-per-byte heuristic plus
+     residual-budget refinement (not a globally optimal discrete IP solver), weighting looped-core
+     layers by `visits_per_tok` and failing closed on infeasible budgets or non-finite inputs.
 
 ---
 
@@ -63,7 +66,7 @@ Technical design, head-to-head synthetic & real-weight benchmarks, and end-to-en
 
 All matrices are $N=256, K=512$, calibrated on $M_{\text{cal}}=64$ samples and evaluated on a
 **strictly disjoint** held-out $M_{\text{eval}}=64$ batch (`tests/test_euq_imix.c`, GCC `-O2 -Werror`
-& Clang-21 ASan+UBSan, `61/61 PASS`, post-P0.5 exact `256`-bound `NVFP4 4/6` & post-P0.6 anchor-preserved `EUQ-NVFP4+`).
+& Clang-21 ASan+UBSan, `62/62 PASS`, post-P0.5 exact `256`-bound `NVFP4 4/6` & post-P0.6 anchor-preserved `EUQ-NVFP4+`).
 
 ### A1: Heavy-Tailed LLM Outliers (`2%` channels at `65x–150x` + Student-t)
 
@@ -176,8 +179,8 @@ Current v2.1 verbatim 5-prompt `512`-token prose outputs, subprocess-executed `6
    - First, `Inkling-2-Mini` already applies RHT + Block-FWHT-64/128 on every quantized matrix,
      which disperses $10\times\text{–}15\times$ real activation spikes before scalar quantization
      (unlike stock `NVFP4`, which lacks Hadamard rotation and suffers a `-18 dB` cliff).
-   - Second, `Inkling-2-Mini-SQ-20.strata` stores its 3,072 MoE experts in `L0..L19` already
-     pre-quantized in `SF4` (`NVFP4`), and its runtime narrows verbatim `F32` routers
+   - Second, `Inkling-2-Mini-SQ-20.strata` stores its 2,560 MoE experts in `L0..L19` (`20 × 128`,
+     out of `3,072` across all `24` layers) already pre-quantized in `SF4` (`NVFP4`), and its runtime narrows verbatim `F32` routers
      (`mlp.gate.weight`) and small attention projections (`ws`, `kd_proj`, `vd_proj`) to `FP16`
      fast copies (`L->rw_f16`). Absorbing aggressive SmoothQuant scales ($\alpha = 0.50$) into
      `mlp_norm` expands `FP16` router dynamic range by up to $4\times$, perturbing occasional
@@ -197,4 +200,5 @@ Current v2.1 verbatim 5-prompt `512`-token prose outputs, subprocess-executed `6
      $\mathrm{CV}(u) \ge 0.35$ gate eliminates Gaussian regression and caps worst-case unweighted
      drift.
    - Offline CPU packing with `--imix-cd 2` takes `~2.1–3.0 min` across all 24 layers × 128 experts
-     on 16 CPU threads (`~1.5×` slower than uncalibrated repack) with **0.0% runtime overhead**.
+     on 16 CPU threads (`~1.5×` slower than uncalibrated repack) while keeping the identical `.eukc v1`
+     decode format (no additional online transform).

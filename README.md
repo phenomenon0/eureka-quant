@@ -12,8 +12,8 @@
 
 | Format / Profile | `euq_convert.py` Flag | Payload bpw | Total-Model Size Note | Serving Status |
 |---|---|---:|---|---|
-| **`EUQ-NVFP4-Stock`** | `--tier p4p --format nvfp4-stock` | `4.50` | Same wire size as stock `NVFP4` (`5.09` total bpw on `Gemma-4-26B` incl. BF16 exempt params) | **Live-verified in unmodified `vLLM 0.15.0`** (`compressed-tensors 0.13.0`, Marlin FP4 MoE, `0` schema/fusion warnings; `--w4a4` schema validated) |
-| **`EUQ-NVFP4+`** | `--tier p4p --format nvfp4-plus --rotation hadamard16` | `4.50` | Same `4.50` weight payload + per-layer scale metadata | Research export (`W4A16` & causal-static `W4A4` numerical simulation verified; native Blackwell serving throughput unmeasured) |
+| **`EUQ-NVFP4-Stock`** | `--tier p4p --format nvfp4-stock` | `4.50` | Same wire size as stock `NVFP4` (`5.09` total bpw on `Gemma-4-26B` incl. BF16 exempt params) | **Live-verified on `OlmoeForCausalLM` (W4A16 Marlin FP4 MoE) in unmodified `vLLM 0.15.0`** (`compressed-tensors 0.13.0`, `0` schema/fusion warnings); `--w4a4` schema validated for unrotated stock export |
+| **`EUQ-NVFP4+`** | `--tier p4p --format nvfp4-plus --rotation hadamard16` | `4.50` | Same `4.50` weight payload + per-layer scale metadata | Research export (`W4A16` & causal-static `W4A4` numerical simulation; `--w4a4` export disabled for rotated `hadamard16` until transformed activation calibration is wired; native Blackwell throughput unmeasured) |
 | **`EUQ-4`** | `--tier p4p --format eukc-lm4` | `4.25` | `-5.6%` payload bits vs `NVFP4` (`14.58` vs `15.29 GiB` VLM on `Gemma-4-26B`) | Native `.eukc v1` in dedicated `Inkling-2-Mini` engine (`eureka-engine`); experimental archive (`exempt_bf16.safetensors` + `tensor_map`) for generic HF models |
 | **`EUQ-3`** / **`EUQ-12G`** | `--tier 12gb --format eukc-12gb` | `3.25` / `3.32` | `-27.8%` payload vs `NVFP4`; `EUQ-12G` (`EUQ-4` attn + `EUQ-3` MoE) saves a matched `3.37 GiB` on `Gemma-4-26B` (`10.85 GiB` est. text / `11.92 GiB` VLM) | CUDA MoE tier (`Inkling-2-Mini` native `.eukc`; generic HF `.eukc` is an archive). Apple Metal planner (`M3U-PEAK`) keeps all-4-bit `EUQ-4` |
 
@@ -23,7 +23,7 @@
 
 ## Verified Post-Audit Receipts (EUQ v2.1)
 
-Full tables, methodology, startup self-tests (`126/126` E4M3FN midpoint parity, `137–145 dB` C11-vs-GPU `W4A4` oracle parity, `0` benchmark-vs-exporter weight diffs), and limitations live in [`docs/MULTI_MODEL_BF16_BENCHMARK.md`](docs/MULTI_MODEL_BF16_BENCHMARK.md) and [`docs/PROSE_EVAL_RECEIPTS.md`](docs/PROSE_EVAL_RECEIPTS.md).
+Full tables, methodology, self-tests (`126/126` E4M3FN midpoint parity, `132–145 dB` C11-vs-GPU dynamic-oracle `W4A4` parity, causal future-token invariance, and `0` diffs on real serialized HF round-trip & padded `48x17` H16 checks), and limitations live in [`docs/MULTI_MODEL_BF16_BENCHMARK.md`](docs/MULTI_MODEL_BF16_BENCHMARK.md) and [`docs/PROSE_EVAL_RECEIPTS.md`](docs/PROSE_EVAL_RECEIPTS.md).
 
 ### 1. Flagship `google/gemma-4-26B-A4B-it` (`48.07 GiB` VLM / `47.00 GiB` Text Raw `BF16`, Apple M3 Ultra)
 
@@ -56,9 +56,9 @@ All `6` cartridges pass `5/5` surface coherence, `5/5` EOS, and `5/5` executed t
 
 | Runtime | Bucket 1 — Verified Today (Zero Upstream PR) | Bucket 2 — Plugin / Upstream Roadmap |
 |---|---|---|
-| **`vLLM 0.15.0`** | **Live-verified today** (`tools/euq_convert.py --tier p4p --format nvfp4-stock --verify`, `compressed-tensors 0.13.0`, Marlin FP4 MoE, `0` schema/fusion warnings; `--w4a4` schema validated). | Fuse input-side `Block-FWHT-16` into `scaled_fp4_quant` for Blackwell `EUQ-NVFP4+` `W4A4`, or custom PyTorch op plugin for `EUQ-4`/`EUQ-3`. |
+| **`vLLM 0.15.0`** | **Live-verified on `OlmoeForCausalLM` W4A16 Marlin FP4 MoE** (`tools/euq_convert.py --tier p4p --format nvfp4-stock --verify`, `compressed-tensors 0.13.0`, `0` schema/fusion warnings; `--w4a4` schema validated for unrotated stock export). | Fuse input-side `Block-FWHT-16` into `scaled_fp4_quant` for Blackwell `EUQ-NVFP4+` `W4A4`, or custom PyTorch op plugin for `EUQ-4`/`EUQ-3`. |
 | **`SGLang` / `TensorRT-LLM`** | Schema-aligned `compressed-tensors` `nvfp4-pack-quantized` output (not yet live-load verified in this repo). | Collect live `SGLang` / `TRT-LLM` load + logprob receipts. |
-| **`eureka-engine`** | **Native `.eukc v1` today** for dedicated `Inkling-2-Mini` (`EUQ-4`, `EUQ-3`, `H4`, `Q25H`) across CUDA, Metal 4.1, Vulkan, WebGPU. | Add generic HF `.eukc` loaders consuming `model.eukc` + `exempt_bf16.safetensors` + `tensor_map`. |
+| **`eureka-engine`** | **Real-weight native `.eukc v1` on CUDA** for dedicated `Inkling-2-Mini` (`EUQ-4`, `EUQ-3`, `H4`, `Q25H`); Metal 4.1 verified via synthetic cold-DRAM suite; Vulkan/WebGPU kernels ship in `kernels/`. | Add generic HF `.eukc` loaders consuming `model.eukc` + `exempt_bf16.safetensors` + `tensor_map`, plus real-weight Metal/Vulkan/WebGPU serving receipts. |
 | **`llama.cpp`** | Not yet integrated (exporter emits `nvfp4-stock`, `nvfp4-plus`, `eukc-lm4`, `eukc-12gb`). | Add `GGML_TYPE_EUQ4` block type or dedicated pre-folded safetensors export. |
 
 ---
@@ -68,7 +68,7 @@ All `6` cartridges pass `5/5` surface coherence, `5/5` EOS, and `5/5` executed t
 All builds target scratch directories outside the source tree (`OUT=/tmp/eureka-quant-build`):
 
 ```bash
-# 1. Build compiled C11 libeuq_imix shared library + GCC -Werror & Clang ASan/UBSan (61/61)
+# 1. Build compiled C11 libeuq_imix shared library + GCC -Werror & Clang ASan/UBSan (62/62)
 make OUT=/tmp/eureka-quant-build lib-imix test-gcc test-asan
 
 # 2. Verify standalone Lean v4.37.1 proofs (81 algebraic/bit-packing/layout theorems, 0 Mathlib)
@@ -88,7 +88,7 @@ python3 tools/euq_convert.py --model google/gemma-4-26B-A4B-it \
   --calib-file /path/to/wikitext2_train.txt --lib /tmp/eureka-quant-build/libeuq_imix.so --verify
 ```
 
-For cloud conversion with pinned dependencies and VRAM preflight, open [`notebooks/euq_convert_colab.ipynb`](notebooks/euq_convert_colab.ipynb).
+For cloud conversion with tested dependency ranges and GPU/host-RAM preflight, open [`notebooks/euq_convert_colab.ipynb`](notebooks/euq_convert_colab.ipynb).
 
 ---
 

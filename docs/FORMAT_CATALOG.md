@@ -15,9 +15,9 @@ A single zero-dependency, little-endian, `mmap`-able binary format shared across
 | **Table of Contents (`euq_tensor_desc_t[]`)** | `256 B` per entry (max `2^20`) | Up to `6` split planes (`plane_off[0..5]`, `plane_bytes[0..5]`), 64-bit offsets (multi-GB MoE safe), `euq_fmt_t`, `EUQ_TFLAG_*`, `aux_param0` (`euq_codebook_id_t`), `32 B` `euq_tensor_quality_t` (`sqnr_db`, `cosine_sim`, `rms_rel_err`, `max_abs_err`, `effective_bpw`, `aux_metric`), per-tensor CRC32C. |
 | **Payload Arena** | `16384 B` (`EUQ_PAGE_ALIGN`) | Zero-copy `mmap` on Linux 4 KiB and Apple Silicon 16 KiB pages. Every non-empty tensor plane is `256 B` (`EUQ_TENSOR_ALIGN`) aligned and pairwise disjoint. |
 
-**Fail-Closed Quality Gate (`euq_open()`):**
-- Refuses truncated, unaligned, overlapping, out-of-bounds, or 1-bit CRC32C-corrupted files.
-- Enforces `verdict_class` (`EUQ_VERDICT_EXACT` / `EUQ_VERDICT_TOLERANCE_PASS` vs `EUQ_VERDICT_REJECTED`) and declared acceptance floors (`min_accept_sqnr_db`, `min_accept_cosine`, `max_accept_kl`, `min_accept_psnr_db`, `min_accept_iou`) unless `EUQ_OPEN_ALLOW_DEGRADED` is explicitly requested for forensic inspection.
+**Quality & Integrity Gate (`euq_open()`, `include/euq_cartridge.h:450,743`):**
+- By default, `euq_open()` checks header CRC32C, TOC CRC32C, bounds, alignment, and non-overlap, and rejects `EUQ_VERDICT_REJECTED` plus declared quality floors (when `EUQ_HFLAG_HAS_QUALITY_GATE` is set) unless `EUQ_OPEN_ALLOW_DEGRADED` is requested for forensic inspection.
+- Per-tensor payload CRC32C is verified when `EUQ_OPEN_VERIFY_DATA_CRC` is set (and `EUQ_HFLAG_HAS_DATA_CRC` is present), and `EUQ_VERDICT_UNVERIFIED` cartridges are refused when `EUQ_OPEN_STRICT_QUALITY` is passed (`euq-cli verify --strict`).
 - **Lean 4.37.1 proof:** `EurekaQuant.EuqCartridge.euq_cartridge_contiguous_partition` proves strict non-overlapping contiguous layout of `header -> metadata -> TOC -> 16 KiB arena -> 256 B-aligned pairwise-disjoint tensor payloads`, with concrete negative witnesses for overlap, unaligned arena, bad `metaOffset`, and OOB spans.
 
 ---
@@ -43,7 +43,7 @@ Every LLM weight row `w` and activation vector `x` can be rotated in blocks of `
 - **Lean 4.37.1 proofs:** `EurekaQuant.Hadamard.{hadamard_sq,hadamard_involution,hadamard_dot_inv,hadamard_linear_inv,hadamard_factor_equiv,hadamard_256_all_subgroups}` and `EurekaQuant.EuqCartridge.euq_fwht_norm_and_involutive`.
 
 ### 2.3 Split-Plane LLM Weight Formats
-All 5 LLM `.eukc` formats keep **Plane 1 = FP16 group scales** (`N * (K / G) * 2` bytes, `G ∈ {64, 128}`, `K % 256 == 0`) so GPU descriptor bindings stay uniform across every format:
+All 5 LLM `.eukc` formats keep **Plane 1 = FP16 group scales** (`N * (K / G) * 2` bytes, `G ∈ {64, 128}`, `K % G == 0`; `K % 256 == 0` with even `N` is required specifically when `EUQ_TFLAG_PAIR_GATE_UP` is set, per `src/euq_llm.c:155–164`) so GPU descriptor bindings stay uniform across every format:
 
 | Format (`euq_fmt_t`) | Codebook (`aux_param0`) | Planes | Plane Layout | Effective bpw (`G=64` / `G=128`) | Kernel Decode Primitive |
 |---|---|---:|---|---:|---|
@@ -67,9 +67,9 @@ Looped-core architectures (e.g., Inkling-2-Mini: 24 physical layers, 48 visits/t
 
 | Tier | Attention Trunk | Looped Core (`L6..17`, 3×) | Early Outer (`L0..5`) | Final Boundary (`L20..23`) | Target Hardware |
 |---|---|---|---|---|---|
-| **`QUALITY`** | `LM4` (core/L0/final), `H4` else | GU: `LM4`, DN: `Q3H` | GU: `LM4`, DN: `Q3H` | `LM4` | CUDA SM86–120a (high fidelity, `20.39 dB` SQNR) |
-| **`BALANCED`** | `LM4` (core/final), `H4` else | GU: `LM4`, DN: `Q3H` | GU: `Q3H`, DN: `Q25H` | `LM4` | CUDA SM86–120a (`12.48 GiB`, v2.1 `171.1–172.9` plain / `190.5–190.9 tok/s` Tree-5, `94.38%–96.25%` 160-pos Top-1 — [`PROSE_EVAL_RECEIPTS.md`](PROSE_EVAL_RECEIPTS.md)) |
-| **`TURBO`** | `LM4` (L0/final), `Q3H` else | `Q3H` | `Q25H` | `LM4` | CUDA max speed / low VRAM (`10.86 GiB`, v2.1 `181.9–182.0` plain / `199.0–212.8 tok/s` Tree-5, `11.84 GiB` exclusive PID VRAM plain — [`PROSE_EVAL_RECEIPTS.md`](PROSE_EVAL_RECEIPTS.md)) |
+| **`QUALITY`** | `LM4` (L0/core/final), `H4` else | GU: `LM4`, DN: `Q3H` | GU: `Q3H`, DN: `Q3H` | GU: `LM4`, DN: `LM4` | CUDA SM86–120a (`12.61 GiB`, `src/euq_llm.c:1484–1493` — [`PROSE_EVAL_RECEIPTS.md`](PROSE_EVAL_RECEIPTS.md)) |
+| **`BALANCED`** | `LM4` (core/final), `H4` (`G=128`) else | GU: `H4`, DN: `Q3H` | GU: `Q3H`, DN: `Q25H` | GU: `H4`, DN: `H4` | CUDA SM86–120a (`12.48 GiB`, `src/euq_llm.c:1495–1504`, v2.1 `171.1–172.9` plain / `190.5–190.9 tok/s` Tree-5 — [`PROSE_EVAL_RECEIPTS.md`](PROSE_EVAL_RECEIPTS.md)) |
+| **`TURBO`** | `LM4` (L0/final), `H4` (`G=128`) else | GU: `Q3H`, DN: `Q25H` | GU: `Q25H`, DN: `Q25H` | GU: `H4`, DN: `Q3H` | CUDA max speed / low VRAM (`10.86 GiB`, `src/euq_llm.c:1506–1516`, v2.1 `181.9–182.0` plain / `199.0–212.8 tok/s` Tree-5, `11.83 GiB` load / `11.84 GiB` plain PID VRAM — [`PROSE_EVAL_RECEIPTS.md`](PROSE_EVAL_RECEIPTS.md)) |
 | **`M3U-PEAK`** | All 4-bit (`LM4` / `H4`) | All 4-bit (`LM4` / `H4`, FP16 SGMM) | All 4-bit (`LM4` / `H4`) | `LM4` | Apple Silicon AGX (avoids sub-4b `Q3H`/`Q25H` ALU unpack drag; beats `TURBO` in M3 Ultra synthetic cold-DRAM speed and precision — [`BENCHMARK_LEDGER.md`](BENCHMARK_LEDGER.md)) |
 
 ### 2.5 Serving Formats Certified in `QuantBit.lean`
