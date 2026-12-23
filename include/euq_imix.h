@@ -60,13 +60,15 @@ typedef enum EuqNvfp4Mode {
 
 typedef struct EuqNvfp4Opts {
   EuqNvfp4Mode mode;
-  uint32_t     hadamard_blk;   // 0, 16, 64, or 128 (EUQ_PLUS default: 64; RTN/4-6: 0)
-  uint32_t     rht_seed;       // default EUQ_LLM_RHT_SEED
-  int          w4a4_mode;      // 0 = optimize for W4A16/W4A8 decode; 1 = optimize for Blackwell W4A4
-  float        alpha_override; // < 0 => auto grid-search in [0, 1]; >= 0 => fixed alpha
-  float        s_min;          // default 0.125f
-  float        s_max;          // default 64.0f
-  int          cd_iters;       // weighted Hadamard coordinate descent sweeps (default 3)
+  uint32_t     hadamard_blk;          // 0, 16, 64, or 128 (EUQ_PLUS default: 64; RTN/4-6: 0)
+  uint32_t     rht_seed;              // default EUQ_LLM_RHT_SEED
+  int          w4a4_mode;             // 0 = optimize for W4A16/W4A8 decode; 1 = optimize for Blackwell W4A4
+  float        alpha_override;        // < 0 => auto grid-search in [0, 1]; >= 0 => fixed alpha
+  float        s_min;                 // default 0.125f
+  float        s_max;                 // default 64.0f
+  int          cd_iters;              // weighted Hadamard coordinate descent sweeps (default 3)
+  float        u_ridge;               // < 0 => default 0.05f (ridge fraction of mean u_eff); 0 => off
+  float        global_scale_override; // > 0 => caller-supplied shared fusion-group global_scale
 } EuqNvfp4Opts;
 
 typedef struct EuqNvfp4Matrix {
@@ -107,6 +109,7 @@ typedef struct EuqImixOpts {
   float s_max;          // default 64.0f
   int   cd_iters;       // weighted Hadamard coordinate descent sweeps (default 3)
   int   w4a4_mode;      // 0 = W4A16/W4A8 decode (default), 1 = W4A4 sensitivity
+  float u_ridge;        // < 0 => default 0.05f (ridge fraction of mean u_eff); 0 => off
 } EuqImixOpts;
 
 typedef struct EuqImixStats {
@@ -115,6 +118,9 @@ typedef struct EuqImixStats {
   double weighted_sqnr_db;   // Exact diag(act_rms^2)-weighted output SQNR (dB)
   double unweighted_sqnr_db; // Unweighted weight SQNR (dB)
   double weighted_mse;       // Total diag(act_rms^2)-weighted squared error
+  double unweighted_cosine;  // Exact measured cosine(W, W_hat)
+  double weighted_cosine;    // Exact measured diag(act_rms^2)-weighted cosine(W, W_hat)
+  double rms_rel_err;        // Exact measured ||W - W_hat||_F / ||W||_F
 } EuqImixStats;
 
 void euq_imix_opts_default(EuqImixOpts* opts);
@@ -179,20 +185,22 @@ typedef enum EuqBatchCodec {
   EUQ_BATCH_EUQ_IMIX_LM4   = 4, // EUQ-iMix-LM4 (4.25 bpw, iMix + Block-FWHT-64 + LM4 + iMix-CD)
   EUQ_BATCH_EUQ_IMIX_Q3H   = 5, // EUQ-iMix-Q3H (3.25 bpw, iMix + Block-FWHT-64 + LM3 + iMix-CD)
   EUQ_BATCH_EUQ_IMIX_Q25H  = 6, // EUQ-iMix-Q25H (2.75 bpw, iMix + Block-FWHT-64 + DUAL25 + iMix-CD)
+  EUQ_BATCH_EUQ_NVFP4_STOCK = 7, // EUQ-NVFP4-Stock (4.50 bpw, unrotated hblk=0, UE4M3FN tick search, Stock-vLLM)
 } EuqBatchCodec;
 
 typedef struct EuqBatchOpts {
   EuqBatchCodec codec;
-  uint32_t      hadamard_blk;   // 0 => default (16 for EUQ_NVFP4_PLUS, 64 for LLM codecs, 0 for RTN/4-6)
-  uint32_t      rht_seed;       // 0 => EUQ_LLM_RHT_SEED
-  int           w4a4_mode;      // 1 => optimize alpha for Blackwell W4A4 activations
-  int           return_rotated; // 0 => W_dq[N,K] original space; 1 => W_rot_q[N,padded_k] rotated+scaled
-  float         alpha_override; // < 0 => auto grid-search; >= 0 => fixed alpha
-  float         s_min;          // <= 0 => default 0.25f
-  float         s_max;          // <= 0 => default 16.0f
-  int           cd_iters;       // < 0 => default (2); 0 => disable CD
-  float         u_ridge;        // < 0 => default 0.05f (ridge fraction of mean u_eff)
-  int           n_threads;      // <= 0 => OpenMP default
+  uint32_t      hadamard_blk;          // 0 => default (16 for EUQ_NVFP4_PLUS, 64 for LLM codecs, 0 for RTN/4-6)
+  uint32_t      rht_seed;              // 0 => EUQ_LLM_RHT_SEED
+  int           w4a4_mode;             // 1 => optimize alpha for Blackwell W4A4 activations
+  int           return_rotated;        // 0 => W_dq[N,K] original space; 1 => W_rot_q[N,padded_k] rotated+scaled
+  float         alpha_override;        // < 0 => auto grid-search; >= 0 => fixed alpha
+  float         s_min;                 // <= 0 => default 0.25f
+  float         s_max;                 // <= 0 => default 16.0f
+  int           cd_iters;              // < 0 => default (2); 0 => disable CD
+  float         u_ridge;               // < 0 => default 0.05f (ridge fraction of mean u_eff)
+  int           n_threads;             // <= 0 => OpenMP/pthread default
+  float         global_scale_override; // > 0 => caller-supplied shared fusion-group global_scale
 } EuqBatchOpts;
 
 typedef struct EuqBatchResult {

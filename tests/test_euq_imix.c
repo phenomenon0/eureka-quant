@@ -579,6 +579,119 @@ static void test_eukc_v1_compat(const char* tmp_dir) {
       free(pb4); free(W128);
     }
 
+    // 6. Astra P0 regression tests:
+    //    (a) Exact published Four-Over-Six global_scale = A / (6*256) = A / 1536 (arXiv:2512.02010 §3.1)
+    //    (b) EUQ-NVFP4+ anchor preservation across candidate deduplication (amax/4 +/-1 ULP kept!)
+    //    (c) Zero benchmark-vs-exporter drift between euq_nvfp4_quantize & euq_imix_batch_quant_dequant
+    //    (d) Fusion-group shared global_scale_override exact parity
+    {
+      const uint64_t NA = 48ull, KA = 128ull;
+      uint64_t arng = 0xA572A20261223ull;
+      float* Wa = (float*)xmalloc((size_t)(NA * KA) * sizeof(float));
+      float* ra = (float*)xmalloc((size_t)KA * sizeof(float));
+      float amax_a = 0.0f;
+      for (uint64_t i = 0ull; i < NA * KA; i++) {
+        Wa[i] = rng_norm(&arng) * 0.05f;
+        if (fabsf(Wa[i]) > amax_a) amax_a = fabsf(Wa[i]);
+      }
+      for (uint64_t k = 0ull; k < KA; k++) ra[k] = (k == 3ull || k == 41ull || k == 97ull) ? 80.0f : 1.0f;
+
+      // (a) Published 4/6 exact 6*256 = 1536 bound
+      EuqNvfp4Opts o46;
+      euq_nvfp4_opts_default(EUQ_NVFP4_FOUR_OVER_SIX, &o46);
+      EuqNvfp4Matrix m46;
+      int rc46 = euq_nvfp4_quantize(Wa, NA, KA, NULL, &o46, &m46);
+      float exp_gs46 = amax_a / (6.0f * 256.0f);
+      CHECK(rc46 == 0 && fabsf(m46.global_scale - exp_gs46) <= 1e-7f * exp_gs46,
+            "Published NVFP4-4/6 uses exact 6*256=1536 bound (got %.7e, exp %.7e)",
+            (double)m46.global_scale, (double)exp_gs46);
+      euq_nvfp4_free(&m46);
+
+      // (b) Deduplication anchor preservation: construct block where amax/4.3 and amax/4.0 both round to
+      // tick 112 (128.0) -> dedup collapses cands[] so old cands[4] bug dropped anchor_a4 - 1 (tick 111 = 120.0)!
+      // Block [532, 240x8, 180x7] with gs=1.0:
+      //   kAmaxDiv ticks: /6=107, /5.4=108, /4.8=110, /4.3=112, /4.0=112 (collision!), /3.6=113, /3.2=114, /2.8=116
+      //   kRmsMult ticks (rms=250.3): {109, 112, 113, 115} -> NONE hit tick 111!
+      //   Only anchor_a4 - 1 reaches tick 111 (MSE=2704 vs next best tick 112 MSE=3456).
+      float gs_col = 1.0f;
+      float blk16[16];
+      blk16[0] = 532.0f;
+      for (int i = 1; i <= 8; i++) blk16[i] = (i & 1) ? 240.0f : -240.0f;
+      for (int i = 9; i < 16; i++) blk16[i] = (i & 1) ? 180.0f : -180.0f;
+      EuqNvfp4Opts ocol;
+      euq_nvfp4_opts_default(EUQ_NVFP4_EUQ_PLUS, &ocol);
+      ocol.hadamard_blk = 0u;
+      ocol.alpha_override = 0.0f;
+      ocol.cd_iters = 0;
+      ocol.global_scale_override = gs_col;
+      EuqNvfp4Matrix mcol;
+      int rcc = euq_nvfp4_quantize(blk16, 1ull, 16ull, NULL, &ocol, &mcol);
+      CHECK(rcc == 0 && mcol.scales[0] == 111u,
+            "EUQ-NVFP4+ preserves amax/4 anchor before dedup (selected tick=%u, expected 111)",
+            (unsigned)mcol.scales[0]);
+      euq_nvfp4_free(&mcol);
+
+      // (c) Zero benchmark-vs-exporter drift (euq_nvfp4_quantize vs euq_imix_batch_quant_dequant)
+      EuqNvfp4Opts oexp;
+      euq_nvfp4_opts_default(EUQ_NVFP4_EUQ_PLUS, &oexp);
+      oexp.hadamard_blk = 16u;
+      oexp.s_min = 0.25f; oexp.s_max = 16.0f;
+      oexp.cd_iters = 2; oexp.u_ridge = 0.05f;
+      EuqNvfp4Matrix mexp;
+      float* dq_exp = (float*)xmalloc((size_t)(NA * KA) * sizeof(float));
+      float* dq_bat = (float*)xmalloc((size_t)(NA * KA) * sizeof(float));
+      int rce = euq_nvfp4_quantize(Wa, NA, KA, ra, &oexp, &mexp);
+      int rcd = (rce == 0) ? euq_nvfp4_dequant(&mexp, dq_exp) : -1;
+      EuqBatchOpts obat;
+      euq_batch_opts_default(EUQ_BATCH_EUQ_NVFP4_PLUS, &obat);
+      obat.hadamard_blk = 16u; obat.cd_iters = 2; obat.u_ridge = 0.05f;
+      EuqBatchResult rbat;
+      int rcb = euq_imix_batch_quant_dequant(Wa, NA, KA, ra, &obat, dq_bat, NULL, &rbat);
+      int n_diff = 0;
+      float max_ed = 0.0f;
+      for (uint64_t i = 0ull; i < NA * KA; i++) {
+        float d = fabsf(dq_exp[i] - dq_bat[i]);
+        if (d > 0.0f) n_diff++;
+        if (d > max_ed) max_ed = d;
+      }
+      CHECK(rce == 0 && rcd == 0 && rcb == 0 && n_diff == 0,
+            "Zero exporter-vs-benchmark drift (euq_nvfp4_quantize vs batch hblk=16: %d/%llu diffs, max=%.2e)",
+            n_diff, (unsigned long long)(NA * KA), (double)max_ed);
+      euq_nvfp4_free(&mexp);
+
+      // (c2) Zero Stock-vLLM unrotated (hblk=0) exporter-vs-benchmark drift
+      EuqNvfp4Opts ost;
+      euq_nvfp4_opts_default(EUQ_NVFP4_EUQ_PLUS, &ost);
+      ost.hadamard_blk = 0u; ost.alpha_override = 0.0f; ost.cd_iters = 0; ost.u_ridge = 0.05f;
+      EuqNvfp4Matrix mst;
+      int rcst1 = euq_nvfp4_quantize(Wa, NA, KA, ra, &ost, &mst);
+      int rcst2 = (rcst1 == 0) ? euq_nvfp4_dequant(&mst, dq_exp) : -1;
+      EuqBatchOpts obst;
+      euq_batch_opts_default(EUQ_BATCH_EUQ_NVFP4_STOCK, &obst);
+      obst.alpha_override = 0.0f; obst.cd_iters = 0; obst.u_ridge = 0.05f;
+      EuqBatchResult rbst;
+      int rcst3 = euq_imix_batch_quant_dequant(Wa, NA, KA, ra, &obst, dq_bat, NULL, &rbst);
+      int n_diff_st = 0;
+      for (uint64_t i = 0ull; i < NA * KA; i++) if (dq_exp[i] != dq_bat[i]) n_diff_st++;
+      CHECK(rcst1 == 0 && rcst2 == 0 && rcst3 == 0 && rbst.hadamard_blk == 0u && n_diff_st == 0,
+            "Zero Stock-vLLM exporter-vs-benchmark drift (hblk=0: %d/%llu diffs)",
+            n_diff_st, (unsigned long long)(NA * KA));
+      euq_nvfp4_free(&mst);
+
+      // (d) Shared fusion-group global_scale_override exact parity
+      float shared_gs = amax_a / (3.5f * 448.0f) * 1.25f;
+      oexp.global_scale_override = shared_gs;
+      obat.global_scale_override = shared_gs;
+      EuqNvfp4Matrix msh;
+      int rsh1 = euq_nvfp4_quantize(Wa, NA, KA, ra, &oexp, &msh);
+      int rsh2 = euq_imix_batch_quant_dequant(Wa, NA, KA, ra, &obat, dq_bat, NULL, &rbat);
+      CHECK(rsh1 == 0 && rsh2 == 0 && msh.global_scale == shared_gs && rbat.global_scale == shared_gs,
+            "Shared fusion-group global_scale_override exact (exp=%.6e, bat=%.6e)",
+            (double)msh.global_scale, (double)rbat.global_scale);
+      euq_nvfp4_free(&msh);
+      free(Wa); free(ra); free(dq_exp); free(dq_bat);
+    }
+
     free(Wb); free(Xb); free(rmb); free(W_dq_nv); free(W_dq_lm4);
     free(s_id); free(signs); free(H16); free(W_rot); free(X_rot); free(Y_ref); free(Y_id);
     free(W_rq); free(s_rq);

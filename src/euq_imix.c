@@ -415,12 +415,11 @@ static void nvfp4_quant_blk16_rtn(const float* x16, float global_scale,
     return;
   }
   uint8_t sb = euq_f32_to_e4m3fn_u(amax / (6.0f * global_scale));
-  if (sb == 0u) sb = 1u;
   float sc = euq_e4m3fn_u_to_f32(sb) * global_scale;
   float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
   *out_sc = sb;
   for (int i = 0; i < 16; i++) {
-    uint8_t q = euq_f32_to_fp4_e2m1(x16[i] * inv);
+    uint8_t q = (sc > 0.0f) ? euq_f32_to_fp4_e2m1(x16[i] * inv) : 0u;
     out_q16[i] = q;
     if (out_dq16) out_dq16[i] = kFp4E2M1All[q] * sc;
   }
@@ -442,19 +441,16 @@ static void nvfp4_quant_blk16_4over6(const float* x16, float global_scale,
   uint8_t cands[2];
   cands[0] = euq_f32_to_e4m3fn_u(amax / (6.0f * global_scale));
   cands[1] = euq_f32_to_e4m3fn_u(amax / (4.0f * global_scale));
-  if (cands[0] == 0u) cands[0] = 1u;
-  if (cands[1] == 0u) cands[1] = 1u;
 
   uint8_t best_sb = cands[0];
   double  best_err = DBL_MAX;
   for (int ci = 0; ci < 2; ci++) {
     if (ci == 1 && cands[1] == cands[0]) continue;
     float sc = euq_e4m3fn_u_to_f32(cands[ci]) * global_scale;
-    if (sc <= 0.0f) continue;
-    float inv = 1.0f / sc;
+    float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
     double err = 0.0;
     for (int i = 0; i < 16; i++) {
-      uint8_t q = euq_f32_to_fp4_e2m1(x16[i] * inv);
+      uint8_t q = (sc > 0.0f) ? euq_f32_to_fp4_e2m1(x16[i] * inv) : 0u;
       double d = (double)x16[i] - (double)(kFp4E2M1All[q] * sc);
       err += d * d;
     }
@@ -464,7 +460,7 @@ static void nvfp4_quant_blk16_4over6(const float* x16, float global_scale,
   float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
   *out_sc = best_sb;
   for (int i = 0; i < 16; i++) {
-    uint8_t q = euq_f32_to_fp4_e2m1(x16[i] * inv);
+    uint8_t q = (sc > 0.0f) ? euq_f32_to_fp4_e2m1(x16[i] * inv) : 0u;
     out_q16[i] = q;
     if (out_dq16) out_dq16[i] = kFp4E2M1All[q] * sc;
   }
@@ -496,9 +492,14 @@ static void nvfp4_quant_blk16_euq_plus(const float* x16, const float* u16,
 
   uint8_t cands[20];
   int n_cands = 0;
+  // Preserve explicit amax/6 and amax/4 anchor codes BEFORE deduplication!
+  uint8_t anchor_a6 = 1u;
+  uint8_t anchor_a4 = 1u;
   for (int i = 0; i < 8; i++) {
     uint8_t sb = euq_f32_to_e4m3fn_u(amax / (kAmaxDiv[i] * global_scale));
     if (sb == 0u) sb = 1u;
+    if (i == 0) anchor_a6 = sb;
+    if (i == 4) anchor_a4 = sb;
     int dup = 0;
     for (int j = 0; j < n_cands; j++) if (cands[j] == sb) { dup = 1; break; }
     if (!dup && n_cands < 20) cands[n_cands++] = sb;
@@ -510,8 +511,8 @@ static void nvfp4_quant_blk16_euq_plus(const float* x16, const float* u16,
     for (int j = 0; j < n_cands; j++) if (cands[j] == sb) { dup = 1; break; }
     if (!dup && n_cands < 20) cands[n_cands++] = sb;
   }
-  // Include +/-1 E4M3FN ULP around amax/4 and amax/6 for exact sub-tick snapping
-  uint8_t anchors[2] = { cands[0], (n_cands > 4) ? cands[4] : cands[0] };
+  // Include +/-1 E4M3FN ULP around amax/6 and amax/4 for exact sub-tick snapping
+  uint8_t anchors[2] = { anchor_a6, anchor_a4 };
   for (int a = 0; a < 2; a++) {
     for (int d = -1; d <= 1; d += 2) {
       int v = (int)anchors[a] + d;
@@ -606,9 +607,11 @@ void euq_nvfp4_opts_default(EuqNvfp4Mode mode, EuqNvfp4Opts* opts) {
   opts->rht_seed       = EUQ_LLM_RHT_SEED;
   opts->w4a4_mode      = 0;
   opts->alpha_override = (mode == EUQ_NVFP4_EUQ_PLUS) ? -1.0f : 0.0f;
-  opts->s_min          = 0.125f;
-  opts->s_max          = 64.0f;
-  opts->cd_iters       = (mode == EUQ_NVFP4_EUQ_PLUS) ? 3 : 0;
+  opts->s_min                 = 0.125f;
+  opts->s_max                 = 64.0f;
+  opts->cd_iters              = (mode == EUQ_NVFP4_EUQ_PLUS) ? 3 : 0;
+  opts->u_ridge               = 0.05f;
+  opts->global_scale_override = 0.0f;
 }
 
 static uint64_t imix_prng(uint64_t* s) {
@@ -641,9 +644,10 @@ static float nvfp4_compute_global_scale(const float* W_f32, uint64_t N, uint64_t
     }
   }
   if (amax_all <= 1e-30f) return 0.0f;
-  // RTN uses max=6*448; 4/6 uses max=4*448 so s4 never clips; EUQ+ uses 3.5*448 for full tick search headroom
+  // RTN uses max=6*448 (2688); published 4/6 (arXiv:2512.02010 §3.1) uses 6*256 (1536);
+  // EUQ+ uses 3.5*448 (1568) for full UE4M3FN tick-search headroom.
   float denom = (mode == EUQ_NVFP4_STOCK_RTN)     ? (6.0f * 448.0f) :
-                (mode == EUQ_NVFP4_FOUR_OVER_SIX) ? (4.0f * 448.0f) :
+                (mode == EUQ_NVFP4_FOUR_OVER_SIX) ? (6.0f * 256.0f) :
                                                     (3.5f * 448.0f);
   return amax_all / denom;
 }
@@ -838,6 +842,7 @@ int euq_nvfp4_quantize(const float* W_f32, uint64_t N, uint64_t K,
 
   const float* u_ptr = NULL;
   if (opts.mode == EUQ_NVFP4_EUQ_PLUS && act_rms) {
+    float ridge = (opts.u_ridge >= 0.0f) ? opts.u_ridge : 0.05f;
     double u_mean = 0.0;
     for (uint64_t k = 0ull; k < K; k++) {
       double uj = ((double)act_rms[k] * (double)act_rms[k]) / ((double)cscale[k] * (double)cscale[k]);
@@ -846,12 +851,19 @@ int euq_nvfp4_quantize(const float* W_f32, uint64_t N, uint64_t K,
     }
     u_mean /= (double)K;
     float u_floor = (float)(u_mean * 1e-6);
-    for (uint64_t k = 0ull; k < K; k++) if (u_vec[k] < u_floor) u_vec[k] = u_floor;
+    float u_add   = (float)(u_mean * (double)ridge);
+    for (uint64_t k = 0ull; k < K; k++) {
+      float v = u_vec[k] + u_add;
+      if (v < u_floor) v = u_floor;
+      u_vec[k] = v;
+    }
     u_ptr = u_vec;
   }
 
   uint32_t hblk = (opts.mode == EUQ_NVFP4_EUQ_PLUS) ? opts.hadamard_blk : 0u;
-  float gs = nvfp4_compute_global_scale(W_f32, N, K, cscale, hblk, opts.rht_seed, (uint32_t)opts.mode, row_b);
+  float gs = (opts.global_scale_override > 0.0f)
+               ? opts.global_scale_override
+               : nvfp4_compute_global_scale(W_f32, N, K, cscale, hblk, opts.rht_seed, (uint32_t)opts.mode, row_b);
 
   for (uint64_t r = 0ull; r < N; r++) {
     const float* wr = W_f32 + (size_t)r * (size_t)K;
@@ -967,7 +979,7 @@ int euq_nvfp4_matmul_w4a4(const EuqNvfp4Matrix* m, const float* X, uint64_t M, f
     }
   }
   float denom = (m->mode == EUQ_NVFP4_STOCK_RTN)     ? (6.0f * 448.0f) :
-                (m->mode == EUQ_NVFP4_FOUR_OVER_SIX) ? (4.0f * 448.0f) :
+                (m->mode == EUQ_NVFP4_FOUR_OVER_SIX) ? (6.0f * 256.0f) :
                                                        (3.5f * 448.0f);
   float x_gs = (x_amax > 1e-30f) ? (x_amax / denom) : 0.0f;
 
@@ -1498,6 +1510,7 @@ void euq_imix_opts_default(EuqImixOpts* opts) {
   opts->s_max          = 64.0f;
   opts->cd_iters       = 3;
   opts->w4a4_mode      = 0;
+  opts->u_ridge        = 0.05f;
 }
 
 int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
@@ -1551,6 +1564,7 @@ int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
 
   const float* u_ptr = NULL;
   if (act_rms) {
+    float ridge = (opts.u_ridge >= 0.0f) ? opts.u_ridge : 0.05f;
     double u_mean = 0.0;
     for (uint64_t k = 0ull; k < K; k++) {
       double uj = ((double)act_rms[k] * (double)act_rms[k]) / ((double)s_vec[k] * (double)s_vec[k]);
@@ -1559,7 +1573,12 @@ int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
     }
     u_mean /= (double)K;
     float u_floor = (float)(u_mean * 1e-6);
-    for (uint64_t k = 0ull; k < K; k++) if (u_vec[k] < u_floor) u_vec[k] = u_floor;
+    float u_add   = (float)(u_mean * (double)ridge);
+    for (uint64_t k = 0ull; k < K; k++) {
+      float v = u_vec[k] + u_add;
+      if (v < u_floor) v = u_floor;
+      u_vec[k] = v;
+    }
     u_ptr = u_vec;
   }
 
@@ -1568,6 +1587,7 @@ int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
   uint8_t* p2 = (L.n_planes == 3u) ? (dst + L.plane_off[2]) : NULL;
 
   double w_sig = 0.0, w_err = 0.0, u_sig = 0.0, u_err = 0.0;
+  double w_hat2 = 0.0, w_dot = 0.0, u_hat2 = 0.0, u_dot = 0.0;
 
   for (uint64_t r = 0ull; r < N; r++) {
     const float* wr = W_f32 + (size_t)r * (size_t)K;
@@ -1666,10 +1686,14 @@ int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
         double wh = (double)dq_buf[k] / (double)s_vec[k];
         double e  = wt - wh;
         double dj = act_rms ? ((double)act_rms[k] * (double)act_rms[k]) : 1.0;
-        w_sig += dj * wt * wt;
-        w_err += dj * e * e;
-        u_sig += wt * wt;
-        u_err += e * e;
+        w_sig  += dj * wt * wt;
+        w_hat2 += dj * wh * wh;
+        w_dot  += dj * wt * wh;
+        w_err  += dj * e * e;
+        u_sig  += wt * wt;
+        u_hat2 += wh * wh;
+        u_dot  += wt * wh;
+        u_err  += e * e;
       }
     }
   }
@@ -1680,6 +1704,9 @@ int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
     out_stats->weighted_mse       = w_err;
     out_stats->weighted_sqnr_db   = (w_err > 1e-30) ? (10.0 * log10((w_sig + 1e-30) / w_err)) : 99.0;
     out_stats->unweighted_sqnr_db = (u_err > 1e-30) ? (10.0 * log10((u_sig + 1e-30) / u_err)) : 99.0;
+    out_stats->unweighted_cosine  = (u_sig > 1e-30 && u_hat2 > 1e-30) ? (u_dot / sqrt(u_sig * u_hat2)) : 1.0;
+    out_stats->weighted_cosine    = (w_sig > 1e-30 && w_hat2 > 1e-30) ? (w_dot / sqrt(w_sig * w_hat2)) : 1.0;
+    out_stats->rms_rel_err        = (u_sig > 1e-30) ? sqrt(u_err / u_sig) : 0.0;
   }
 
   free(s_vec); free(u_vec); free(row_buf); free(dq_buf);
@@ -1864,8 +1891,13 @@ void euq_imatrix_free(EuqImatrix* im) {
 
 // ---- Fast OpenMP Batch Matrix Quantize + Dequantize API ---------------------
 
+static int batch_is_nvfp4(EuqBatchCodec codec) {
+  return (codec <= EUQ_BATCH_EUQ_NVFP4_PLUS) || (codec == EUQ_BATCH_EUQ_NVFP4_STOCK);
+}
+
 static uint32_t batch_resolve_hblk(EuqBatchCodec codec, uint32_t req) {
-  if (codec == EUQ_BATCH_NVFP4_RTN || codec == EUQ_BATCH_NVFP4_46) return 0u;
+  if (codec == EUQ_BATCH_NVFP4_RTN || codec == EUQ_BATCH_NVFP4_46 ||
+      codec == EUQ_BATCH_EUQ_NVFP4_STOCK) return 0u;
   if (codec == EUQ_BATCH_EUQ_NVFP4_PLUS) {
     if (req == 16u || req == 64u || req == 128u) return req;
     return 16u;
@@ -1875,7 +1907,7 @@ static uint32_t batch_resolve_hblk(EuqBatchCodec codec, uint32_t req) {
 }
 
 static uint32_t batch_resolve_align(EuqBatchCodec codec, uint32_t hblk) {
-  if (codec <= EUQ_BATCH_EUQ_NVFP4_PLUS) {
+  if (batch_is_nvfp4(codec)) {
     return (hblk > 16u) ? hblk : 16u;
   }
   return (hblk > 64u) ? hblk : 64u;
@@ -1890,6 +1922,7 @@ void euq_batch_opts_default(EuqBatchCodec codec, EuqBatchOpts* opts) {
   opts->w4a4_mode      = 0;
   opts->return_rotated = 0;
   opts->alpha_override = (codec == EUQ_BATCH_EUQ_NVFP4_PLUS ||
+                          codec == EUQ_BATCH_EUQ_NVFP4_STOCK ||
                           codec == EUQ_BATCH_EUQ_IMIX_LM4 ||
                           codec == EUQ_BATCH_EUQ_IMIX_Q3H ||
                           codec == EUQ_BATCH_EUQ_IMIX_Q25H) ? -1.0f : 0.0f;
@@ -1899,8 +1932,9 @@ void euq_batch_opts_default(EuqBatchCodec codec, EuqBatchOpts* opts) {
                           codec == EUQ_BATCH_EUQ_IMIX_LM4 ||
                           codec == EUQ_BATCH_EUQ_IMIX_Q3H ||
                           codec == EUQ_BATCH_EUQ_IMIX_Q25H) ? 2 : 0;
-  opts->u_ridge        = 0.05f;
-  opts->n_threads      = 0;
+  opts->u_ridge               = 0.05f;
+  opts->n_threads             = 0;
+  opts->global_scale_override = 0.0f;
 }
 
 uint64_t euq_batch_padded_k(EuqBatchCodec codec, uint32_t hadamard_blk, uint64_t K) {
@@ -2068,7 +2102,7 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
   if (opts_in) opts = *opts_in;
   else euq_batch_opts_default(EUQ_BATCH_EUQ_NVFP4_PLUS, &opts);
 
-  if (opts.codec < EUQ_BATCH_NVFP4_RTN || opts.codec > EUQ_BATCH_EUQ_IMIX_Q25H) return -1;
+  if (opts.codec < EUQ_BATCH_NVFP4_RTN || opts.codec > EUQ_BATCH_EUQ_NVFP4_STOCK) return -1;
   if (check_finite_array(W_f32, (size_t)(N * K)) != 0) return -1;
   if (act_rms && check_valid_rms(act_rms, (size_t)K) != 0) return -1;
 
@@ -2083,9 +2117,10 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
                      opts.codec == EUQ_BATCH_EUQ_IMIX_Q25H) ? 2 : 0);
   float    ridge = (opts.u_ridge >= 0.0f) ? opts.u_ridge : 0.05f;
   uint64_t K_pad = euq_batch_padded_k(opts.codec, hblk, K);
-  int      is_nv = (opts.codec <= EUQ_BATCH_EUQ_NVFP4_PLUS);
+  int      is_nv = batch_is_nvfp4(opts.codec);
   int      use_cal = (act_rms != NULL) &&
                      (opts.codec == EUQ_BATCH_EUQ_NVFP4_PLUS ||
+                      opts.codec == EUQ_BATCH_EUQ_NVFP4_STOCK ||
                       opts.codec == EUQ_BATCH_EUQ_IMIX_LM4 ||
                       opts.codec == EUQ_BATCH_EUQ_IMIX_Q3H ||
                       opts.codec == EUQ_BATCH_EUQ_IMIX_Q25H);
@@ -2208,10 +2243,13 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
     u_ptr = u_pad;
   }
 
-  // Pass 1 (NVFP4 only): global scale across all N rows in parallel
+  // Pass 1 (NVFP4 only): global scale across all N rows in parallel (or caller override)
   float gs = 0.0f;
   int   nt_eff = batch_resolve_threads(opts.n_threads);
   if (is_nv) {
+    if (opts.global_scale_override > 0.0f) {
+      gs = opts.global_scale_override;
+    } else {
     float amax_all = 0.0f;
     int   oom1 = 0;
 #ifdef _OPENMP
@@ -2296,9 +2334,10 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
     }
     if (amax_all > 1e-30f) {
       float denom = (opts.codec == EUQ_BATCH_NVFP4_RTN) ? (6.0f * 448.0f) :
-                    (opts.codec == EUQ_BATCH_NVFP4_46)  ? (4.0f * 448.0f) :
+                    (opts.codec == EUQ_BATCH_NVFP4_46)  ? (6.0f * 256.0f) :
                                                           (3.5f * 448.0f);
       gs = amax_all / denom;
+    }
     }
   }
 
@@ -2523,7 +2562,7 @@ int euq_imix_batch_quant_dequant_3d(const float* W_f32, uint64_t E, uint64_t N, 
   EuqBatchOpts sub_opts;
   if (opts_in) sub_opts = *opts_in;
   else euq_batch_opts_default(EUQ_BATCH_EUQ_NVFP4_PLUS, &sub_opts);
-  if (sub_opts.codec < EUQ_BATCH_NVFP4_RTN || sub_opts.codec > EUQ_BATCH_EUQ_IMIX_Q25H) return -1;
+  if (sub_opts.codec < EUQ_BATCH_NVFP4_RTN || sub_opts.codec > EUQ_BATCH_EUQ_NVFP4_STOCK) return -1;
 
   int nt_eff = batch_resolve_threads(sub_opts.n_threads);
   uint64_t K_pad = euq_batch_padded_k(sub_opts.codec, sub_opts.hadamard_blk, K);

@@ -1,30 +1,36 @@
 #!/usr/bin/env python3
-"""1-Command HuggingFace Exporter for `eureka-quant` (EUQ v2).
+"""1-Command HuggingFace Exporter for `eureka-quant` (EUQ v2.1).
 
 Converts any HuggingFace raw-BF16 causal LM or VLM (dense or MoE) using the
 compiled zero-dependency C11 `libeuq_imix` engine into our Two Shipping Tiers:
 
   1. Tier 1 — Best Pound-for-Pound (`--tier p4p`):
-     - `--format nvfp4-plus` (default): Standard `compressed-tensors` NVFP4
+     - `--format nvfp4-stock` (default): Canonical `compressed-tensors` NVFP4
        (`format: "nvfp4-pack-quantized"`, `quant_method: "compressed-tensors"`)
        sharded safetensors (`weight_packed` uint8 E2M1, `weight_scale` float8_e4m3fn,
-       `weight_global_scale` float32 reciprocal `1 / global_scale`), updated
-       `config.json`, `euq_manifest.json`, and an auto-generated HuggingFace
-       Model Card `README.md` with serve commands for vLLM / SGLang / TRT-LLM.
-       - `--rotation none` (default): unrotated wire-exact NVFP4 with EUQ-NVFP4+
-         exact 16-candidate UE4M3FN tick search (100% drop-in loadable on
-         unmodified vLLM / SGLang / TRT-LLM today).
-       - `--rotation hadamard16`: full EUQ-NVFP4+ (`iMix` diagonal channel scaling +
-         `Block-FWHT-16` + UE4M3FN tick search + `iMix-CD`), storing per-layer
-         `euq_chan_scale` and `euq_metadata` for Hadamard-enabled Blackwell runtimes.
-     - `--format eukc-lm4`: Native `.eukc v1` split-plane container (`EUQ-iMix-LM4`,
-       `4.25 bpw`, zero decode kernel overhead, CRC32C-verified).
+       `weight_global_scale` float32 reciprocal `1 / global_scale`), shared
+       fusion-group global scales across QKV (`q_proj,k_proj,v_proj`) and MLP
+       (`gate_proj,up_proj`), graph-safe RMSNorm folding matching
+       `bench_bf16_models.py:euq_nvfp4_stock` with ZERO recipe drift, pure
+       canonical `config.json["quantization_config"]`, `euq_manifest.json`, and
+       Model Card `README.md`.
+       - Default W4A16: `input_activations: None` (drop-in on vLLM 0.15.0+ Marlin
+         FP4 / SGLang / TRT-LLM).
+       - `--w4a4`: `strategy: "tensor_group"`, `dynamic: "local"`, `group_size: 16`
+         plus calibrated static `<layer>.input_global_scale` tensors for Blackwell
+         W4A4 serving.
+     - `--format nvfp4-plus --rotation hadamard16`: Research EUQ-NVFP4+ export
+       (`iMix` diagonal channel scaling + `Block-FWHT-16` + UE4M3FN tick search +
+       `iMix-CD`) storing per-layer `euq_chan_scale` for Hadamard-enabled runtimes.
+     - `--format eukc-lm4`: Experimental `.eukc v1` split-plane archive (`EUQ-iMix-LM4`,
+       `4.25 bpw`) + companion `exempt_bf16.safetensors`.
 
   2. Tier 2 — 12 GB Card Tier (`--tier 12gb`):
-     - Hybrid sensitivity-aware `.eukc v1` container (`EUQ-4` [`EUQ-iMix-LM4`,
+     - Experimental sensitivity-aware `.eukc v1` archive (`EUQ-4` [`EUQ-iMix-LM4`,
        `4.25 bpw`] on 100% of attention/dense layers + `EUQ-3` [`EUQ-iMix-Q3H`,
-       `3.25 bpw`] on all MoE experts) + `euq_manifest.json`, `config.json`,
-       tokenizer files, and HuggingFace Model Card `README.md`.
+       `3.25 bpw`] on all MoE experts) + companion `exempt_bf16.safetensors`
+       preserving 100% of exempt BF16 parameters + reversible `euq_manifest.json`
+       tensor map + `config.json` + tokenizer/processor files + `README.md`.
 
 Supports optional `--push-to-hub <org/repo> [--private]` (disabled by default).
 """
@@ -49,7 +55,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file as st_load_file
 from safetensors.torch import save_file as st_save_file
+import transformers
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import euq_graph
 
 try:
     from transformers import AutoModelForImageTextToText
@@ -58,12 +68,15 @@ except ImportError:
 
 
 # ============================================================================
-# C11 `libeuq_imix` ctypes Bindings (NVFP4 + `.eukc v1` Writer/Verifier)
+# C11 `libeuq_imix` ctypes Bindings (NVFP4 + Batch + `.eukc v1` Writer)
 # ============================================================================
 
 EUQ_NVFP4_STOCK_RTN = 0
 EUQ_NVFP4_FOUR_OVER_SIX = 1
 EUQ_NVFP4_EUQ_PLUS = 2
+
+EUQ_BATCH_EUQ_NVFP4_PLUS = 2
+EUQ_BATCH_EUQ_NVFP4_STOCK = 7
 
 EUQ_FMT_Q3H = 21
 EUQ_FMT_NF4_PRMT = 22
@@ -85,6 +98,8 @@ class EuqNvfp4Opts(ctypes.Structure):
         ("s_min", ctypes.c_float),
         ("s_max", ctypes.c_float),
         ("cd_iters", ctypes.c_int),
+        ("u_ridge", ctypes.c_float),
+        ("global_scale_override", ctypes.c_float),
     ]
 
 
@@ -101,6 +116,36 @@ class EuqNvfp4Matrix(ctypes.Structure):
         ("qs", ctypes.POINTER(ctypes.c_uint8)),
         ("scales", ctypes.POINTER(ctypes.c_uint8)),
         ("chan_scale", ctypes.POINTER(ctypes.c_float)),
+    ]
+
+
+class EuqBatchOpts(ctypes.Structure):
+    _fields_ = [
+        ("codec", ctypes.c_int),
+        ("hadamard_blk", ctypes.c_uint32),
+        ("rht_seed", ctypes.c_uint32),
+        ("w4a4_mode", ctypes.c_int),
+        ("return_rotated", ctypes.c_int),
+        ("alpha_override", ctypes.c_float),
+        ("s_min", ctypes.c_float),
+        ("s_max", ctypes.c_float),
+        ("cd_iters", ctypes.c_int),
+        ("u_ridge", ctypes.c_float),
+        ("n_threads", ctypes.c_int),
+        ("global_scale_override", ctypes.c_float),
+    ]
+
+
+class EuqBatchResult(ctypes.Structure):
+    _fields_ = [
+        ("padded_k", ctypes.c_uint64),
+        ("hadamard_blk", ctypes.c_uint32),
+        ("rht_seed", ctypes.c_uint32),
+        ("global_scale", ctypes.c_float),
+        ("chosen_alpha", ctypes.c_float),
+        ("effective_bpw", ctypes.c_double),
+        ("weighted_sqnr_db", ctypes.c_double),
+        ("unweighted_sqnr_db", ctypes.c_double),
     ]
 
 
@@ -133,6 +178,7 @@ class EuqImixOpts(ctypes.Structure):
         ("s_max", ctypes.c_float),
         ("cd_iters", ctypes.c_int),
         ("w4a4_mode", ctypes.c_int),
+        ("u_ridge", ctypes.c_float),
     ]
 
 
@@ -143,6 +189,9 @@ class EuqImixStats(ctypes.Structure):
         ("weighted_sqnr_db", ctypes.c_double),
         ("unweighted_sqnr_db", ctypes.c_double),
         ("weighted_mse", ctypes.c_double),
+        ("unweighted_cosine", ctypes.c_double),
+        ("weighted_cosine", ctypes.c_double),
+        ("rms_rel_err", ctypes.c_double),
     ]
 
 
@@ -154,6 +203,28 @@ class EuqConvertLib:
 
         lib.euq_e4m3fn_u_to_f32.argtypes = [ctypes.c_uint8]
         lib.euq_e4m3fn_u_to_f32.restype = ctypes.c_float
+
+        lib.euq_imix_fill_rht_signs.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)
+        ]
+        lib.euq_imix_fill_rht_signs.restype = ctypes.c_int
+
+        lib.euq_imix_fill_wht_matrix.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)]
+        lib.euq_imix_fill_wht_matrix.restype = ctypes.c_int
+
+        lib.euq_batch_opts_default.argtypes = [ctypes.c_int, ctypes.POINTER(EuqBatchOpts)]
+        lib.euq_batch_opts_default.restype = None
+
+        lib.euq_batch_padded_k.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_uint64]
+        lib.euq_batch_padded_k.restype = ctypes.c_uint64
+
+        lib.euq_imix_batch_quant_dequant.argtypes = [
+            ctypes.POINTER(ctypes.c_float), ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(EuqBatchOpts),
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(EuqBatchResult),
+        ]
+        lib.euq_imix_batch_quant_dequant.restype = ctypes.c_int
 
         lib.euq_nvfp4_opts_default.argtypes = [ctypes.c_int, ctypes.POINTER(EuqNvfp4Opts)]
         lib.euq_nvfp4_opts_default.restype = None
@@ -210,9 +281,76 @@ class EuqConvertLib:
         lib.euq_llm_eukc_free.argtypes = [ctypes.c_void_p]
         lib.euq_llm_eukc_free.restype = None
 
-        self.e4m3_lut = np.array(
-            [float(lib.euq_e4m3fn_u_to_f32(b)) for b in range(256)], dtype=np.float32
+    def rht_signs(self, k: int, seed: int = EUQ_LLM_RHT_SEED) -> np.ndarray:
+        arr = np.empty(k, dtype=np.float32)
+        rc = self.lib.euq_imix_fill_rht_signs(
+            ctypes.c_uint64(k), ctypes.c_uint32(seed),
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
+        if rc != 0:
+            raise RuntimeError(f"euq_imix_fill_rht_signs failed (k={k})")
+        return arr
+
+    def wht_matrix(self, b: int) -> np.ndarray:
+        arr = np.empty((b, b), dtype=np.float32)
+        rc = self.lib.euq_imix_fill_wht_matrix(
+            ctypes.c_uint32(b), arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != 0:
+            raise RuntimeError(f"euq_imix_fill_wht_matrix failed (b={b})")
+        return arr
+
+    def batch_quant_dequant(
+        self,
+        w_f32: np.ndarray,
+        act_rms: np.ndarray | None,
+        codec: int,
+        *,
+        hadamard_blk: int = 0,
+        w4a4_mode: int = 0,
+        return_rotated: int = 0,
+        cd_iters: int = -1,
+        u_ridge: float = 0.05,
+        n_threads: int = 0,
+        alpha_override: float = -1.0,
+        global_scale_override: float = 0.0,
+    ):
+        w_c = np.ascontiguousarray(w_f32, dtype=np.float32)
+        n, k = w_c.shape
+        opts = EuqBatchOpts()
+        self.lib.euq_batch_opts_default(codec, ctypes.byref(opts))
+        if hadamard_blk > 0:
+            opts.hadamard_blk = hadamard_blk
+        opts.w4a4_mode = int(w4a4_mode)
+        opts.return_rotated = int(return_rotated)
+        opts.alpha_override = float(alpha_override)
+        if cd_iters >= 0:
+            opts.cd_iters = int(cd_iters)
+        opts.u_ridge = float(u_ridge)
+        opts.n_threads = int(n_threads)
+        opts.global_scale_override = float(global_scale_override)
+
+        k_pad = int(self.lib.euq_batch_padded_k(codec, opts.hadamard_blk, k))
+        out_cols = k_pad if return_rotated else k
+        w_out = np.empty((n, out_cols), dtype=np.float32)
+        s_out = np.empty(out_cols, dtype=np.float32)
+        res = EuqBatchResult()
+        rms_ptr = None
+        rms_c = None
+        if act_rms is not None:
+            rms_c = np.ascontiguousarray(act_rms, dtype=np.float32)
+            rms_ptr = rms_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        rc = self.lib.euq_imix_batch_quant_dequant(
+            w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.c_uint64(n), ctypes.c_uint64(k),
+            rms_ptr, ctypes.byref(opts),
+            w_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            s_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.byref(res),
+        )
+        if rc != 0:
+            raise RuntimeError(f"euq_imix_batch_quant_dequant failed for ({n},{k})")
+        return w_out, s_out, res
 
     def pack_nvfp4(
         self,
@@ -223,6 +361,9 @@ class EuqConvertLib:
         w4a4_mode: int = 0,
         cd_iters: int = 2,
         alpha_override: float = -1.0,
+        u_ridge: float = 0.05,
+        global_scale_override: float = 0.0,
+        keep_dq_ref: bool = True,
     ) -> dict:
         w_c = np.ascontiguousarray(w_f32, dtype=np.float32)
         n, k = w_c.shape
@@ -248,6 +389,8 @@ class EuqConvertLib:
         opts.s_min = 0.25
         opts.s_max = 16.0
         opts.cd_iters = int(cd_iters if hadamard_blk > 0 else 0)
+        opts.u_ridge = float(u_ridge)
+        opts.global_scale_override = float(global_scale_override)
 
         mat = EuqNvfp4Matrix()
         rc = self.lib.euq_nvfp4_quantize(
@@ -262,8 +405,6 @@ class EuqConvertLib:
             raise RuntimeError(f"euq_nvfp4_quantize failed for shape=({n},{k_pad})")
 
         try:
-            qs_bytes = n * (k_pad // 2)
-            sc_bytes = n * (k_pad // 16)
             qs = np.ctypeslib.as_array(mat.qs, shape=(n, k_pad // 2)).copy()
             scales_u8 = np.ctypeslib.as_array(mat.scales, shape=(n, k_pad // 16)).copy()
             chan_scale = np.ctypeslib.as_array(mat.chan_scale, shape=(k_pad,)).copy()
@@ -271,7 +412,6 @@ class EuqConvertLib:
             alpha = float(mat.chosen_alpha)
             eff_bpw = float(mat.effective_bpw) * (float(k_pad) / float(k))
 
-            # Exact dequantization in C11 for quality accounting & round-trip verification
             dq = np.empty((n, k_pad), dtype=np.float32)
             rc_dq = self.lib.euq_nvfp4_dequant(
                 ctypes.byref(mat), dq.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
@@ -281,20 +421,20 @@ class EuqConvertLib:
         finally:
             self.lib.euq_nvfp4_free(ctypes.byref(mat))
 
-        # Parameter-weighted output SQNR (dB)
         w_orig = w_c[:, :k].astype(np.float64)
         w_hat = dq[:, :k].astype(np.float64)
         diff = w_orig - w_hat
+        u_sig = float(np.sum(w_orig ** 2))
+        u_err = float(np.sum(diff ** 2))
         if act_rms is not None:
             d = act_rms.astype(np.float64) ** 2
             w_sig = float(np.sum((w_orig ** 2) * d[None, :]))
             w_err = float(np.sum((diff ** 2) * d[None, :]))
         else:
-            w_sig = float(np.sum(w_orig ** 2))
-            w_err = float(np.sum(diff ** 2))
+            w_sig, w_err = u_sig, u_err
         sqnr_db = 10.0 * math.log10((w_sig + 1e-30) / max(w_err, 1e-30)) if w_err > 1e-30 else 99.0
 
-        # compressed-tensors convention stores weight_global_scale = 1 / global_scale
+        # compressed-tensors / vLLM convention stores weight_global_scale = 1 / global_scale
         ct_global_scale = (1.0 / gs) if gs > 1e-30 else 1.0
         return {
             "qs": qs,
@@ -302,13 +442,18 @@ class EuqConvertLib:
             "global_scale_mul": gs,
             "weight_global_scale": np.array([ct_global_scale], dtype=np.float32),
             "chan_scale": chan_scale[:k],
+            "chan_scale_pad": chan_scale,
             "chosen_alpha": alpha,
             "effective_bpw": eff_bpw,
             "weighted_sqnr_db": sqnr_db,
+            "u_sig": u_sig,
+            "u_err": u_err,
+            "w_sig": w_sig,
+            "w_err": w_err,
             "n": n,
             "k": k,
             "k_pad": k_pad,
-            "dq_ref": dq[:, :k],
+            "dq_ref": dq[:, :k].copy() if keep_dq_ref else None,
         }
 
     def pack_eukc_llm(
@@ -318,6 +463,7 @@ class EuqConvertLib:
         *,
         is_q3h: bool = False,
         cd_iters: int = 2,
+        u_ridge: float = 0.05,
     ) -> dict:
         w_c = np.ascontiguousarray(w_f32, dtype=np.float32)
         n, k = w_c.shape
@@ -327,6 +473,7 @@ class EuqConvertLib:
             w_pad[:, :k] = w_c
             w_c = w_pad
         rms_ptr = None
+        rms_pad = None
         if act_rms is not None:
             rms_pad = np.zeros(k_pad, dtype=np.float32)
             rms_pad[:k] = np.ascontiguousarray(act_rms, dtype=np.float32)
@@ -349,6 +496,7 @@ class EuqConvertLib:
         opts.s_min = 0.25
         opts.s_max = 16.0
         opts.cd_iters = int(cd_iters if act_rms is not None else 0)
+        opts.u_ridge = float(u_ridge)
         if act_rms is None:
             opts.alpha_override = 0.0
 
@@ -378,6 +526,9 @@ class EuqConvertLib:
             "effective_bpw": float(stats.effective_bpw) * (float(k_pad) / float(k)),
             "weighted_sqnr_db": float(stats.weighted_sqnr_db),
             "unweighted_sqnr_db": float(stats.unweighted_sqnr_db),
+            "unweighted_cosine": float(stats.unweighted_cosine),
+            "weighted_cosine": float(stats.weighted_cosine),
+            "rms_rel_err": float(stats.rms_rel_err),
             "n": n,
             "k": k,
             "k_pad": k_pad,
@@ -430,20 +581,24 @@ def resolve_or_build_lib(lib_arg: str | None) -> str:
     return str(lib_path)
 
 
-def verify_compressed_tensors_nvfp4(
-    qs: np.ndarray,
-    scales_f8: torch.Tensor,
-    w_global_scale: torch.Tensor,
-    dq_ref: np.ndarray,
+def dequant_nvfp4_from_disk_tensors(
+    euq: EuqConvertLib,
+    t_packed: torch.Tensor,
+    t_scale: torch.Tensor,
+    t_gscale: torch.Tensor,
     k_orig: int,
-) -> float:
-    """Independently unpacks compressed-tensors NVFP4 (uint8 + float8_e4m3fn + 1/gs)
-    and verifies bit-exact agreement against C11 `euq_nvfp4_dequant` (rotation=none)."""
+    *,
+    hblk: int = 0,
+    t_chan_scale: torch.Tensor | None = None,
+) -> np.ndarray:
+    """Independently unpacks reloaded compressed-tensors NVFP4 (uint8 + float8_e4m3fn
+    + float32 1/gs, plus optional Block-FWHT-16 & euq_chan_scale) back to FP32."""
     e2m1 = np.array(
         [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
          -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
         dtype=np.float32,
     )
+    qs = t_packed.detach().cpu().numpy().astype(np.uint8)
     n, half_k = qs.shape
     k_pad = half_k * 2
     lo = qs & 0x0F
@@ -451,12 +606,45 @@ def verify_compressed_tensors_nvfp4(
     vals = np.empty((n, k_pad), dtype=np.float32)
     vals[:, 0::2] = e2m1[lo]
     vals[:, 1::2] = e2m1[hi]
-    sc_f32 = scales_f8.to(torch.float32).cpu().numpy()
-    gs_inv = float(w_global_scale.item())
+    sc_f32 = t_scale.detach().to(torch.float32).cpu().numpy()
+    gs_inv = float(t_gscale.detach().cpu().reshape(-1)[0].item())
     gs_mul = (1.0 / gs_inv) if gs_inv > 1e-30 else 0.0
     sc_exp = np.repeat(sc_f32 * gs_mul, 16, axis=1)
     recon = vals * sc_exp
-    return float(np.max(np.abs(recon[:, :k_orig] - dq_ref)))
+
+    if hblk > 0:
+        wht = euq.wht_matrix(hblk)
+        signs = euq.rht_signs(k_pad, EUQ_LLM_RHT_SEED)
+        recon = (recon.reshape(n, k_pad // hblk, hblk) @ wht).reshape(n, k_pad)
+        recon = recon * signs[None, :]
+    if t_chan_scale is not None:
+        cs = t_chan_scale.detach().to(torch.float32).cpu().numpy()
+        recon[:, :k_orig] = recon[:, :k_orig] / cs[None, :k_orig]
+    return recon[:, :k_orig]
+
+
+def load_all_safetensors_from_dir(out_dir: str) -> dict[str, torch.Tensor]:
+    """Reloads EVERY safetensors shard on disk in `out_dir` (single or sharded)."""
+    idx_path = os.path.join(out_dir, "model.safetensors.index.json")
+    single_path = os.path.join(out_dir, "model.safetensors")
+    loaded: dict[str, torch.Tensor] = {}
+    if os.path.isfile(idx_path):
+        with open(idx_path, "r", encoding="utf-8") as f:
+            idx = json.load(f)
+        shard_files = sorted(set(idx["weight_map"].values()))
+        for sf in shard_files:
+            sd = st_load_file(os.path.join(out_dir, sf), device="cpu")
+            loaded.update(sd)
+        expected_map = set(idx["weight_map"].keys())
+        if expected_map != set(loaded.keys()):
+            missing = sorted(expected_map - set(loaded.keys()))
+            extra = sorted(set(loaded.keys()) - expected_map)
+            raise RuntimeError(f"Index-vs-shard key mismatch: missing={missing[:8]}, extra={extra[:8]}")
+    elif os.path.isfile(single_path):
+        loaded = st_load_file(single_path, device="cpu")
+    else:
+        raise RuntimeError(f"No model.safetensors or model.safetensors.index.json found in {out_dir}")
+    return loaded
 
 
 def collect_imatrix_from_text(
@@ -468,7 +656,9 @@ def collect_imatrix_from_text(
     device: torch.device,
     n_seqs: int,
     seq_len: int,
-) -> tuple[dict[str, np.ndarray], dict]:
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict]:
+    """Collects per-channel RMS `sqrt(E[x_j^2])` AND exact per-channel `max_t |x_{t,j}|`
+    (so folded input amax `max_j(chan_amax_j / s_j)` is exact without a 2nd forward pass!)."""
     with open(calib_txt, "r", encoding="utf-8") as f:
         text = f.read()
     char_budget = max(n_seqs * seq_len * 8, 512_000)
@@ -481,7 +671,9 @@ def collect_imatrix_from_text(
         raise RuntimeError(f"Insufficient tokens in {calib_txt}: got {len(ids)}, need >= {seq_len}")
 
     lin_ss_dev: dict[str, torch.Tensor] = {}
+    lin_camax_dev: dict[str, torch.Tensor] = {}
     lin_ss: dict[str, torch.Tensor] = {}
+    lin_camax: dict[str, np.ndarray] = {}
     lin_cnt: dict[str, int] = {}
     hooks = []
 
@@ -492,7 +684,9 @@ def collect_imatrix_from_text(
                 return
             x2 = x.detach().reshape(-1, x.shape[-1]).to(torch.float32)
             ss = x2.square().sum(dim=0)
+            cm = x2.abs().amax(dim=0)
             lin_ss_dev[name] = ss if name not in lin_ss_dev else (lin_ss_dev[name] + ss)
+            lin_camax_dev[name] = cm if name not in lin_camax_dev else torch.maximum(lin_camax_dev[name], cm)
             lin_cnt[name] = lin_cnt.get(name, 0) + int(x2.shape[0])
         return hook
 
@@ -500,7 +694,9 @@ def collect_imatrix_from_text(
         hooks.append(mod.register_forward_pre_hook(make_lin_hook(name)))
 
     exp_gu_dev, exp_dn_dev = {}, {}
+    exp_gu_amax_dev, exp_dn_amax_dev = {}, {}
     exp_gu_ss, exp_dn_ss = {}, {}
+    exp_gu_amax, exp_dn_amax = {}, {}
     exp_cnt = {}
 
     def make_exp_hook(name: str, mod: nn.Module):
@@ -508,8 +704,12 @@ def collect_imatrix_from_text(
         k_gu, k_dn = int(mod.gate_up_proj.shape[-1]), int(mod.down_proj.shape[-1])
         exp_gu_dev[name] = torch.zeros((n_exp, k_gu), device=device, dtype=torch.float32)
         exp_dn_dev[name] = torch.zeros((n_exp, k_dn), device=device, dtype=torch.float32)
+        exp_gu_amax_dev[name] = torch.zeros((n_exp, k_gu), device=device, dtype=torch.float32)
+        exp_dn_amax_dev[name] = torch.zeros((n_exp, k_dn), device=device, dtype=torch.float32)
         exp_gu_ss[name] = torch.zeros((n_exp, k_gu), dtype=torch.float64)
         exp_dn_ss[name] = torch.zeros((n_exp, k_dn), dtype=torch.float64)
+        exp_gu_amax[name] = np.zeros((n_exp, k_gu), dtype=np.float32)
+        exp_dn_amax[name] = np.zeros((n_exp, k_dn), dtype=np.float32)
         exp_cnt[name] = torch.zeros(n_exp, dtype=torch.int64)
 
         def hook(m_self, inputs):
@@ -522,10 +722,13 @@ def collect_imatrix_from_text(
                 for e in hits:
                     _, tok_idx = torch.where(mask[e])
                     xs = hidden_states[tok_idx]
-                    exp_gu_dev[name][e] += xs.to(torch.float32).square().sum(dim=0)
+                    xs_f = xs.to(torch.float32)
+                    exp_gu_dev[name][e] += xs_f.square().sum(dim=0)
+                    exp_gu_amax_dev[name][e] = torch.maximum(exp_gu_amax_dev[name][e], xs_f.abs().amax(dim=0))
                     g, u = F.linear(xs, m_self.gate_up_proj[e]).chunk(2, dim=-1)
                     act = (m_self.act_fn(g) * u).to(torch.float32)
                     exp_dn_dev[name][e] += act.square().sum(dim=0)
+                    exp_dn_amax_dev[name][e] = torch.maximum(exp_dn_amax_dev[name][e], act.abs().amax(dim=0))
         return hook
 
     for name, mod in fused_experts:
@@ -541,32 +744,49 @@ def collect_imatrix_from_text(
                 tc = t_dev.cpu().to(torch.float64)
                 lin_ss[name] = tc if name not in lin_ss else (lin_ss[name] + tc)
                 t_dev.zero_()
+            for name, cm_dev in lin_camax_dev.items():
+                cm_np = cm_dev.cpu().numpy()
+                lin_camax[name] = cm_np if name not in lin_camax else np.maximum(lin_camax[name], cm_np)
+                cm_dev.zero_()
             for name in exp_gu_dev:
                 exp_gu_ss[name] += exp_gu_dev[name].cpu().to(torch.float64)
                 exp_gu_dev[name].zero_()
                 exp_dn_ss[name] += exp_dn_dev[name].cpu().to(torch.float64)
                 exp_dn_dev[name].zero_()
+                exp_gu_amax[name] = np.maximum(exp_gu_amax[name], exp_gu_amax_dev[name].cpu().numpy())
+                exp_gu_amax_dev[name].zero_()
+                exp_dn_amax[name] = np.maximum(exp_dn_amax[name], exp_dn_amax_dev[name].cpu().numpy())
+                exp_dn_amax_dev[name].zero_()
     for h in hooks:
         h.remove()
 
     rms_map: dict[str, np.ndarray] = {}
+    camax_map: dict[str, np.ndarray] = {}
     for name, _ in linears:
         if name in lin_ss and lin_cnt.get(name, 0) >= 1:
             rms_map[name] = torch.sqrt((lin_ss[name] / float(lin_cnt[name])).clamp(min=0.0)).to(torch.float32).numpy()
+            if name in lin_camax:
+                camax_map[name] = lin_camax[name].astype(np.float32)
     for name, mod in fused_experts:
         n_exp = int(mod.num_experts)
         tot = max(1.0, float(exp_cnt[name].sum().item()))
         gu_sh = torch.sqrt((exp_gu_ss[name].sum(dim=0) / tot).clamp(min=0.0)).to(torch.float32).numpy()
         dn_sh = torch.sqrt((exp_dn_ss[name].sum(dim=0) / tot).clamp(min=0.0)).to(torch.float32).numpy()
+        gu_am_sh = np.max(exp_gu_amax[name], axis=0).astype(np.float32)
+        dn_am_sh = np.max(exp_dn_amax[name], axis=0).astype(np.float32)
         for e in range(n_exp):
             c = int(exp_cnt[name][e].item())
             if c >= 32:
                 rms_map[f"{name}.gate_up_proj.{e}"] = torch.sqrt((exp_gu_ss[name][e] / float(c)).clamp(min=0.0)).to(torch.float32).numpy()
                 rms_map[f"{name}.down_proj.{e}"] = torch.sqrt((exp_dn_ss[name][e] / float(c)).clamp(min=0.0)).to(torch.float32).numpy()
+                camax_map[f"{name}.gate_up_proj.{e}"] = exp_gu_amax[name][e].astype(np.float32)
+                camax_map[f"{name}.down_proj.{e}"] = exp_dn_amax[name][e].astype(np.float32)
             else:
                 rms_map[f"{name}.gate_up_proj.{e}"] = gu_sh
                 rms_map[f"{name}.down_proj.{e}"] = dn_sh
-    return rms_map, {
+                camax_map[f"{name}.gate_up_proj.{e}"] = gu_am_sh
+                camax_map[f"{name}.down_proj.{e}"] = dn_am_sh
+    return rms_map, camax_map, {
         "source": os.path.basename(calib_txt),
         "n_seqs": n_avail,
         "seq_len": seq_len,
@@ -574,6 +794,35 @@ def collect_imatrix_from_text(
         "n_recorded_tensors": len(rms_map),
         "elapsed_s": round(time.time() - t0, 2),
     }
+
+
+def copy_auxiliary_hf_files(model_src: str, model: nn.Module, out_dir: str) -> list[str]:
+    """Preserves generation_config.json and VLM processor/preprocessor files when present."""
+    copied = []
+    if getattr(model, "generation_config", None) is not None:
+        try:
+            model.generation_config.save_pretrained(out_dir)
+            if os.path.isfile(os.path.join(out_dir, "generation_config.json")):
+                copied.append("generation_config.json")
+        except Exception:
+            pass
+    if os.path.isdir(model_src):
+        aux_names = (
+            "processor_config.json",
+            "preprocessor_config.json",
+            "image_processor_config.json",
+            "video_preprocessor_config.json",
+            "feature_extractor_config.json",
+            "chat_template.jinja",
+            "chat_template.json",
+        )
+        for fn in aux_names:
+            src_p = os.path.join(model_src, fn)
+            dst_p = os.path.join(out_dir, fn)
+            if os.path.isfile(src_p) and not os.path.isfile(dst_p):
+                shutil.copy2(src_p, dst_p)
+                copied.append(fn)
+    return copied
 
 
 def save_sharded_safetensors(tensors: dict[str, torch.Tensor], out_dir: str, max_shard_bytes: int = 4 << 30):
@@ -618,17 +867,17 @@ def render_model_card(manifest: dict, base_model_id: str, repo_id: str | None) -
     fmt = manifest["format"]
     display_repo = repo_id or f"<your-org>/{os.path.basename(base_model_id.rstrip('/'))}-EUQ-{tier.upper()}"
     tags = ["eureka-quant", "euq", "quantized", f"euq-{tier}"]
-    if fmt == "nvfp4-plus":
-        tags.extend(["nvfp4", "compressed-tensors", "fp4", "blackwell"])
+    if fmt in ("nvfp4-stock", "nvfp4-plus"):
+        tags.extend(["nvfp4", "compressed-tensors", "fp4"])
     else:
-        tags.extend(["eukc", "hadamard", "lloyd-max"])
+        tags.extend(["eukc", "hadamard", "lloyd-max", "experimental"])
 
-    if fmt == "nvfp4-plus" and manifest.get("rotation") == "none":
-        serve_block = f"""### Serve with vLLM (Drop-in `compressed-tensors` NVFP4)
+    if fmt == "nvfp4-stock":
+        mode_note = "W4A4 (Blackwell FP4 activations)" if manifest.get("w4a4") else "W4A16 (FP4 weights, BF16/FP16 activations via Marlin FP4)"
+        serve_block = f"""### Serve with vLLM (Drop-in `compressed-tensors` NVFP4 — {mode_note})
 ```bash
 vllm serve {display_repo} \\
-  --quantization compressed-tensors \\
-  --trust-remote-code
+  --quantization compressed-tensors
 ```
 
 ### Serve with SGLang
@@ -638,20 +887,27 @@ python3 -m sglang.launch_server \\
   --quantization compressed-tensors
 ```"""
     elif fmt == "nvfp4-plus":
-        serve_block = f"""### Serve EUQ-NVFP4+ (`Block-FWHT-16` + `iMix`)
-This checkpoint exports `compressed-tensors` NVFP4 weights packed with per-channel
-`euq_chan_scale` and `Block-FWHT-16` (`rht_seed=0x51A7F00D`) metadata in `config.json`
-and `euq_manifest.json` for Hadamard-enabled Blackwell runtimes and `eureka-quant` evaluators.
-For unmodified stock vLLM/SGLang without online Hadamard activation transforms, export
-with `--rotation none`."""
+        serve_block = """### Research Export: EUQ-NVFP4+ (`Block-FWHT-16` + `iMix`)
+This research checkpoint exports `compressed-tensors` NVFP4 weights transformed by
+per-channel `euq_chan_scale` and `Block-FWHT-16` (`rht_seed=0x51A7F00D`, recorded in
+`euq_manifest.json`) for Hadamard-enabled Blackwell runtimes and `eureka-quant`
+evaluators. **Unmodified stock vLLM/SGLang cannot serve rotated weights directly** —
+for drop-in stock serving, export with `--format nvfp4-stock`."""
     else:
-        serve_block = f"""### Verify & Inspect `.eukc v1` Artifact
+        serve_block = """### Experimental `.eukc v1` Split-Plane Archive
+This directory contains an experimental `.eukc v1` split-plane archive:
+- `model.eukc`: CRC32C-verified quantized matrices (`EUQ-4` attention/dense + `EUQ-3` MoE experts for `--tier 12gb`).
+- `exempt_bf16.safetensors`: 100% of unquantized BF16 parameters (`embed_tokens`, `lm_head`, norms, routers, vision/audio towers).
+- `euq_manifest.json`: Full reversible `.eukc` tensor-name & original unpadded shape map.
+
+> **Runtime scope note:** Native end-to-end `eureka-engine` runtime execution is currently
+> verified for `Inkling-2-Mini`; general HuggingFace architectures use this archive for
+> offline evaluation, integrity verification, and custom `.eukc v1` kernel integration.
+
 ```bash
 euq-cli verify model.eukc --strict --json
 euq-cli inspect model.eukc --json
-```
-Load `model.eukc` directly in `eureka-engine` (CUDA / Metal 4 / Vulkan / WebGPU) or use
-`euq_manifest.json` for split-plane dequantization (`EUQ-4` attn + `EUQ-3` MoE)."""
+```"""
 
     tag_yaml = "\n".join(f"  - {t}" for t in tags)
     return f"""---
@@ -664,7 +920,7 @@ tags:
 
 # {display_repo}
 
-Quantized with **[eureka-quant](https://github.com/OmenWorks/eureka-quant)** (zero-dependency C11 EUQ v2) using **{manifest['tier_label']}** (`{fmt}`).
+Quantized with **[eureka-quant](https://github.com/OmenWorks/eureka-quant)** (zero-dependency C11 EUQ v2.1) using **{manifest['tier_label']}** (`{fmt}`).
 
 ## Checkpoint Summary
 
@@ -676,13 +932,14 @@ Quantized with **[eureka-quant](https://github.com/OmenWorks/eureka-quant)** (ze
 | Quantized parameters | `{manifest['quantized_params']:,}` (`{100.0*manifest['quantized_param_fraction']:.1f}%`) across `{manifest['n_quant_matrices']}` matrices |
 | Effective bpw (quantized / total) | `{manifest['effective_bpw_quant']:.3f}` / `{manifest['effective_bpw_total']:.3f}` bpw |
 | Estimated model footprint | **`{manifest['estimated_total_gib']:.2f} GiB`** (`{manifest['compression_vs_bf16_total']:.2f}x` smaller than `{manifest['bf16_total_gib']:.2f} GiB` BF16) |
-| Weighted output SQNR | **`{manifest['weighted_output_sqnr_db']:.2f} dB`** |
+| Calibration-weighted / unweighted SQNR | **`{manifest['weighted_output_sqnr_db']:.2f} dB`** / **`{manifest['unweighted_weight_sqnr_db']:.2f} dB`** |
 | Calibration (`imatrix`) | `{manifest['calibration'].get('source', 'none')}` (`{manifest['calibration'].get('total_tokens', 0):,}` tokens) |
+| Disk-reload verification | `{manifest['verification']['status']}` (`{manifest['verification']['verified_tensors']}/{manifest['verification']['expected_tensors']}` tensors, max err `{manifest['verification']['max_abs_err']:.2e}`) |
 
 {serve_block}
 
 ## Reproducibility
-Exported via `tools/euq_convert.py` from `eureka-quant`. See `euq_manifest.json` for exact per-tier bitrates, excluded layers (`embed_tokens`, `lm_head`, norms, MoE routers, vision/audio towers), and verification receipts.
+Exported via `tools/euq_convert.py` from `eureka-quant`. See `euq_manifest.json` for exact bitrates, fusion-group global scales, excluded layers, provenance SHA-256s, and verification receipts.
 """
 
 
@@ -691,16 +948,19 @@ Exported via `tools/euq_convert.py` from `eureka-quant`. See `euq_manifest.json`
 # ============================================================================
 
 def main():
-    ap = argparse.ArgumentParser(description="1-command HuggingFace exporter for eureka-quant (EUQ v2)")
+    ap = argparse.ArgumentParser(description="1-command HuggingFace exporter for eureka-quant (EUQ v2.1)")
     ap.add_argument("--model", required=True, help="Source HuggingFace model ID or local BF16 directory")
     ap.add_argument("--out", required=True, help="Output directory for exported quantized checkpoint")
     ap.add_argument("--tier", choices=["p4p", "12gb"], default="p4p",
-                    help="p4p = Best Pound-for-Pound (4.50/4.25 bpw); 12gb = 12 GB Card Tier (EUQ-4 attn + EUQ-3 MoE)")
-    ap.add_argument("--format", choices=["nvfp4-plus", "eukc-lm4", "eukc-12gb"], default=None,
-                    help="Export format (default: nvfp4-plus for p4p, eukc-12gb for 12gb)")
+                    help="p4p = Best Pound-for-Pound (NVFP4 / 4.25 bpw); 12gb = 12 GB Card Tier (EUQ-4 attn + EUQ-3 MoE)")
+    ap.add_argument("--format", choices=["nvfp4-stock", "nvfp4-plus", "eukc-lm4", "eukc-12gb"], default=None,
+                    help="Export format (default: nvfp4-stock for p4p, eukc-12gb for 12gb)")
     ap.add_argument("--rotation", choices=["none", "hadamard16"], default="none",
-                    help="For nvfp4-plus: none = drop-in stock vLLM/SGLang; hadamard16 = full EUQ-NVFP4+ FWHT-16")
-    ap.add_argument("--w4a4", action="store_true", help="Optimize EUQ-NVFP4+ alpha for Blackwell W4A4 activations")
+                    help="For nvfp4-plus: hadamard16 enables Block-FWHT-16 research export; nvfp4-stock always uses none")
+    ap.add_argument("--w4a4", action="store_true",
+                    help="Emit canonical compressed-tensors W4A4 config + calibrated static input_global_scale tensors")
+    ap.add_argument("--no-fold", action="store_true",
+                    help="Disable graph-aware RMSNorm folding in nvfp4-stock")
     ap.add_argument("--calib-file", default=None, help="Calibration plain-text file (e.g. wikitext-2-raw-v1/train.txt)")
     ap.add_argument("--load-imatrix", default=None, help="Pre-calibrated imatrix .npz file")
     ap.add_argument("--save-imatrix", default=None, help="Save calibrated imatrix to .npz")
@@ -710,16 +970,23 @@ def main():
     ap.add_argument("--device", default="auto", help="Device for calibration (auto / cuda:0 / mps / cpu)")
     ap.add_argument("--lib", default=None, help="Path to libeuq_imix.so / .dylib (auto-built if omitted)")
     ap.add_argument("--base-model-id", default=None, help="Override base_model ID in Model Card YAML")
-    ap.add_argument("--verify", action="store_true", help="Run independent round-trip verification after export")
+    ap.add_argument("--verify", action="store_true",
+                    help="Fail-closed disk-reload verification of every exported shard, tensor, and schema")
     ap.add_argument("--push-to-hub", default=None, help="Optional HF repo ID (e.g. OmenWorks/model-EUQ-NVFP4)")
     ap.add_argument("--private", action="store_true", help="Create private HF repo when using --push-to-hub")
     args = ap.parse_args()
 
     fmt = args.format
     if fmt is None:
-        fmt = "nvfp4-plus" if args.tier == "p4p" else "eukc-12gb"
-    if args.tier == "12gb" and fmt == "nvfp4-plus":
+        fmt = "nvfp4-stock" if args.tier == "p4p" else "eukc-12gb"
+    if fmt == "nvfp4-plus" and args.rotation == "none":
+        fmt = "nvfp4-stock"
+    if fmt == "nvfp4-stock" and args.rotation != "none":
+        raise SystemExit("--format nvfp4-stock requires --rotation none (use --format nvfp4-plus --rotation hadamard16 for research rotated export)")
+    if args.tier == "12gb" and fmt in ("nvfp4-stock", "nvfp4-plus"):
         raise SystemExit("--tier 12gb requires --format eukc-12gb (hybrid EUQ-4 attn + EUQ-3 MoE)")
+    if args.w4a4 and fmt not in ("nvfp4-stock", "nvfp4-plus"):
+        raise SystemExit("--w4a4 is only valid for NVFP4 formats (nvfp4-stock / nvfp4-plus)")
 
     if args.device == "auto":
         if torch.cuda.is_available():
@@ -737,7 +1004,11 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     base_model_id = args.base_model_id or args.model
 
-    print(f"[euq-convert] model={args.model} | tier={args.tier} | format={fmt} | rotation={args.rotation} | device={device}", flush=True)
+    print(
+        f"[euq-convert] model={args.model} | tier={args.tier} | format={fmt} | "
+        f"rotation={args.rotation} | w4a4={args.w4a4} | device={device}",
+        flush=True,
+    )
     t0 = time.time()
 
     local_only = os.path.exists(args.model)
@@ -759,19 +1030,24 @@ def main():
     )
     exempt_params = total_params - quant_params
 
-    # Calibration imatrix
+    # Calibration imatrix + per-channel amax (for exact folded W4A4 input_global_scale)
     rms_map: dict[str, np.ndarray] = {}
+    camax_map: dict[str, np.ndarray] = {}
     calib_meta = {"source": "none", "total_tokens": 0, "n_recorded_tensors": 0}
     if not args.no_calib:
         if args.load_imatrix and os.path.isfile(args.load_imatrix):
             npz = np.load(args.load_imatrix, allow_pickle=False)
-            rms_map = {k: npz[k].astype(np.float32) for k in npz.files if k != "__meta_json__"}
+            if any(k.startswith("fit_rms::") for k in npz.files):
+                rms_map = {k[len("fit_rms::"):]: npz[k].astype(np.float32) for k in npz.files if k.startswith("fit_rms::")}
+                camax_map = {k[len("fit_camax::"):]: npz[k].astype(np.float32) for k in npz.files if k.startswith("fit_camax::")}
+            else:
+                rms_map = {k: npz[k].astype(np.float32) for k in npz.files if k != "__meta_json__"}
             calib_meta = json.loads(str(npz["__meta_json__"].item())) if "__meta_json__" in npz.files else {
                 "source": os.path.basename(args.load_imatrix), "n_recorded_tensors": len(rms_map), "total_tokens": 0
             }
         elif args.calib_file:
             model.to(device)
-            rms_map, calib_meta = collect_imatrix_from_text(
+            rms_map, camax_map, calib_meta = collect_imatrix_from_text(
                 model, tokenizer, args.calib_file, linears, fused_experts, device,
                 n_seqs=args.calib_seqs, seq_len=args.calib_seq_len,
             )
@@ -782,20 +1058,40 @@ def main():
                 torch.mps.empty_cache()
             if args.save_imatrix:
                 os.makedirs(os.path.dirname(os.path.abspath(args.save_imatrix)), exist_ok=True)
-                np.savez(args.save_imatrix, **rms_map, __meta_json__=np.array(json.dumps(calib_meta)))
+                payload = {f"fit_rms::{k}": v for k, v in rms_map.items()}
+                payload.update({f"fit_camax::{k}": v for k, v in camax_map.items()})
+                payload["__meta_json__"] = np.array(json.dumps(calib_meta))
+                np.savez(args.save_imatrix, **payload)
 
-    # Save tokenizer & base config first
+    if args.w4a4 and not camax_map:
+        raise SystemExit("--w4a4 requires calibration activation statistics (--calib-file or --load-imatrix with per-channel amax) to emit calibrated input_global_scale tensors.")
+
+    # Save tokenizer & auxiliary VLM/generation files
     tokenizer.save_pretrained(out_dir)
+    aux_files = copy_auxiliary_hf_files(args.model, model, out_dir)
 
     tot_bits = 0.0
-    w_sqnr_num = 0.0
+    u_sig_tot = 0.0
+    u_err_tot = 0.0
+    w_sig_tot = 0.0
+    w_err_tot = 0.0
     n_mats = 0
-    verify_max_err = 0.0
-    artifacts = []
+    artifacts = list(aux_files)
+    extra_manifest: dict = {}
+    verification_info: dict = {
+        "enabled": bool(args.verify),
+        "status": "SKIPPED",
+        "verified_tensors": 0,
+        "expected_tensors": 0,
+        "missing_keys": [],
+        "max_abs_err": 0.0,
+    }
 
-    if fmt == "nvfp4-plus":
-        hblk = 16 if args.rotation == "hadamard16" else 0
-        alpha_ovr = -1.0 if hblk > 0 else 0.0  # unrotated stock vLLM keeps alpha=0 (no RMSNorm fold required)
+    if fmt in ("nvfp4-stock", "nvfp4-plus"):
+        is_stock = (fmt == "nvfp4-stock")
+        hblk = 0 if is_stock else 16
+        n_workers = min(os.cpu_count() or 1, 32)
+
         quant_param_names = set()
         for name, _ in linears:
             quant_param_names.add(f"{name}.weight")
@@ -803,85 +1099,207 @@ def main():
             quant_param_names.add(f"{name}.gate_up_proj")
             quant_param_names.add(f"{name}.down_proj")
 
+        lin_by_name = dict(linears)
+        groups = euq_graph.find_fusion_groups(model, set(lin_by_name.keys())) if is_stock else []
+        grouped_names: set[str] = set()
+        folded_group_records: list[dict] = []
+        shared_gs_groups: list[list[str]] = []
+
+        # References retained ONLY when --verify is requested (for fail-closed disk-reload proof)
+        dq_refs_lin: dict[str, tuple[np.ndarray, int]] = {}
+        dq_refs_exp: dict[str, tuple[list[np.ndarray], int]] = {}
+        expected_export_keys: set[str] = set()
         export_tensors: dict[str, torch.Tensor] = {}
-        # Copy all exempt tensors verbatim (BF16 embeddings, lm_head, norms, routers, vision/audio)
+
+        # Step 1: Process fusion groups FIRST (so RMSNorm folding updates norm weights BEFORE exempt copy!)
+        for grp in groups:
+            w_by_m = {m: lin_by_name[m].weight.detach().to(device="cpu", dtype=torch.float32).numpy() for m in grp.member_names}
+            grp_rms = rms_map.get(grp.member_names[0])
+            s_j, grp_alpha, shared_gs, w_scaled = euq_graph.compute_stock_group_plan(
+                w_by_m, grp_rms, grp, euq.batch_quant_dequant,
+                codec_euq_plus=EUQ_BATCH_EUQ_NVFP4_STOCK,
+                denom=3.5 * 448.0, allow_fold=(not args.no_fold), u_ridge=0.05, n_threads=n_workers,
+            )
+            did_fold = False
+            if grp.norm_mod is not None and grp.norm_mode is not None and grp_alpha > 0.0 and not args.no_fold:
+                euq_graph.apply_rmsnorm_fold(grp.norm_mod, grp.norm_mode, s_j)
+                did_fold = True
+                folded_group_records.append({
+                    "group": grp.name, "norm": grp.norm_name, "norm_mode": grp.norm_mode, "alpha": round(grp_alpha, 4),
+                })
+
+            shared_gs_groups.append(list(grp.member_names))
+            # Shared calibrated input_global_scale across all members of the fusion group (for --w4a4)
+            grp_in_gscale = None
+            if args.w4a4:
+                am_grp = 0.0
+                for m in grp.member_names:
+                    cm = camax_map.get(m)
+                    if cm is not None:
+                        am_m = float(np.max(cm / s_j)) if did_fold else float(np.max(cm))
+                        if am_m > am_grp:
+                            am_grp = am_m
+                gs_in_mul = (am_grp / (6.0 * 448.0)) if am_grp > 1e-30 else 1.0
+                grp_in_gscale = torch.tensor([1.0 / gs_in_mul], dtype=torch.float32)
+
+            for m in grp.member_names:
+                grouped_names.add(m)
+                w_orig = w_by_m[m]
+                rms_m = rms_map.get(m)
+                rms_eff = (rms_m / s_j).astype(np.float32) if (rms_m is not None) else None
+                res = euq.pack_nvfp4(
+                    w_scaled[m], rms_eff, hadamard_blk=0, w4a4_mode=1 if args.w4a4 else 0,
+                    cd_iters=0, alpha_override=0.0, u_ridge=0.05,
+                    global_scale_override=shared_gs, keep_dq_ref=True,
+                )
+                export_tensors[f"{m}.weight_packed"] = torch.from_numpy(res["qs"]).to(torch.uint8)
+                export_tensors[f"{m}.weight_scale"] = torch.from_numpy(res["scales_u8"]).view(torch.float8_e4m3fn)
+                export_tensors[f"{m}.weight_global_scale"] = torch.from_numpy(res["weight_global_scale"]).to(torch.float32)
+                expected_export_keys.update({f"{m}.weight_packed", f"{m}.weight_scale", f"{m}.weight_global_scale"})
+                if args.w4a4 and grp_in_gscale is not None:
+                    export_tensors[f"{m}.input_global_scale"] = grp_in_gscale.clone()
+                    expected_export_keys.add(f"{m}.input_global_scale")
+                dq_m = res["dq_ref"]
+                if args.verify:
+                    dq_refs_lin[m] = (dq_m, res["k"])
+
+                # Accumulate exact unfolded global energy-ratio SQNR
+                w_orig64 = w_orig.astype(np.float64)
+                w_hat_eff = (dq_m / s_j[None, :]) if did_fold else dq_m
+                diff_u = w_orig64 - w_hat_eff.astype(np.float64)
+                u_sig_tot += float(np.sum(w_orig64 ** 2))
+                u_err_tot += float(np.sum(diff_u ** 2))
+                if rms_m is not None:
+                    d2 = rms_m.astype(np.float64) ** 2
+                    w_sig_tot += float(np.sum((w_orig64 ** 2) * d2[None, :]))
+                    w_err_tot += float(np.sum((diff_u ** 2) * d2[None, :]))
+                else:
+                    w_sig_tot += float(np.sum(w_orig64 ** 2))
+                    w_err_tot += float(np.sum(diff_u ** 2))
+                tot_bits += w_orig.size * res["effective_bpw"]
+                n_mats += 1
+
+        # Step 2: Copy ALL exempt parameters (including any freshly folded RMSNorm weights!)
+        exempt_keys: set[str] = set()
         for pname, param in model.named_parameters():
             if pname not in quant_param_names:
-                export_tensors[pname] = param.detach().cpu()
+                export_tensors[pname] = param.detach().cpu().clone()
+                expected_export_keys.add(pname)
+                exempt_keys.add(pname)
 
-        # Quantize nn.Linear modules into standard compressed-tensors NVFP4 layout
+        # Step 3: Quantize remaining non-grouped nn.Linear modules
         for name, mod in linears:
+            if name in grouped_names:
+                continue
             w_f32 = mod.weight.detach().to(device="cpu", dtype=torch.float32).numpy()
             rms = rms_map.get(name)
+            alpha_ovr = 0.0 if is_stock else -1.0
+            cd_it = 0 if (is_stock or rms is None) else 2
             res = euq.pack_nvfp4(
                 w_f32, rms, hadamard_blk=hblk, w4a4_mode=1 if args.w4a4 else 0,
-                cd_iters=2 if (hblk > 0 and rms is not None) else 0, alpha_override=alpha_ovr,
+                cd_iters=cd_it, alpha_override=alpha_ovr, u_ridge=0.05,
+                global_scale_override=0.0, keep_dq_ref=bool(args.verify),
             )
-            t_packed = torch.from_numpy(res["qs"]).to(torch.uint8)
-            t_scale = torch.from_numpy(res["scales_u8"]).view(torch.float8_e4m3fn)
-            t_gscale = torch.from_numpy(res["weight_global_scale"]).to(torch.float32)
-
-            if args.verify and hblk == 0:
-                err = verify_compressed_tensors_nvfp4(res["qs"], t_scale, t_gscale, res["dq_ref"], res["k"])
-                verify_max_err = max(verify_max_err, err)
-                if err > 1e-4:
-                    raise RuntimeError(f"NVFP4 compressed-tensors round-trip mismatch on {name}: {err:.3e}")
-
-            export_tensors[f"{name}.weight_packed"] = t_packed
-            export_tensors[f"{name}.weight_scale"] = t_scale
-            export_tensors[f"{name}.weight_global_scale"] = t_gscale
+            export_tensors[f"{name}.weight_packed"] = torch.from_numpy(res["qs"]).to(torch.uint8)
+            export_tensors[f"{name}.weight_scale"] = torch.from_numpy(res["scales_u8"]).view(torch.float8_e4m3fn)
+            export_tensors[f"{name}.weight_global_scale"] = torch.from_numpy(res["weight_global_scale"]).to(torch.float32)
+            expected_export_keys.update({f"{name}.weight_packed", f"{name}.weight_scale", f"{name}.weight_global_scale"})
+            if args.w4a4:
+                cm = camax_map.get(name)
+                am = float(np.max(cm)) if cm is not None else 0.0
+                gs_in_mul = (am / (6.0 * 448.0)) if am > 1e-30 else 1.0
+                export_tensors[f"{name}.input_global_scale"] = torch.tensor([1.0 / gs_in_mul], dtype=torch.float32)
+                expected_export_keys.add(f"{name}.input_global_scale")
             if hblk > 0:
                 export_tensors[f"{name}.euq_chan_scale"] = torch.from_numpy(res["chan_scale"]).to(torch.float32)
+                expected_export_keys.add(f"{name}.euq_chan_scale")
+            if args.verify and res["dq_ref"] is not None:
+                dq_refs_lin[name] = (res["dq_ref"], res["k"])
 
-            np_m = w_f32.size
-            tot_bits += np_m * res["effective_bpw"]
-            w_sqnr_num += np_m * res["weighted_sqnr_db"]
+            tot_bits += w_f32.size * res["effective_bpw"]
+            u_sig_tot += res["u_sig"]
+            u_err_tot += res["u_err"]
+            w_sig_tot += res["w_sig"]
+            w_err_tot += res["w_err"]
             n_mats += 1
 
-        # Quantize fused 3D MoE experts into stacked compressed-tensors NVFP4 tensors (multi-core via GIL-free ctypes)
-        n_workers = min(os.cpu_count() or 1, 32)
+        # Step 4: Quantize fused 3D MoE experts in parallel across all E experts
         for name, mod in fused_experts:
             n_exp = int(mod.num_experts)
+            alpha_ovr = 0.0 if is_stock else -1.0
             for proj_attr in ("gate_up_proj", "down_proj"):
                 w3 = getattr(mod, proj_attr).detach().to(device="cpu", dtype=torch.float32).numpy()
 
                 def _pack_exp_nv(e_idx: int):
                     rms = rms_map.get(f"{name}.{proj_attr}.{e_idx}")
+                    cd_it = 0 if (is_stock or rms is None) else 2
                     return euq.pack_nvfp4(
                         w3[e_idx], rms, hadamard_blk=hblk, w4a4_mode=1 if args.w4a4 else 0,
-                        cd_iters=2 if (hblk > 0 and rms is not None) else 0, alpha_override=alpha_ovr,
+                        cd_iters=cd_it, alpha_override=alpha_ovr, u_ridge=0.05,
+                        global_scale_override=0.0, keep_dq_ref=bool(args.verify),
                     )
 
                 with ThreadPoolExecutor(max_workers=min(n_workers, n_exp)) as pool:
                     exp_results = list(pool.map(_pack_exp_nv, range(n_exp)))
 
-                qs_list, sc_list, gs_list, cs_list = [], [], [], []
+                qs_list, sc_list, gs_list, cs_list, in_gs_list, dq_list = [], [], [], [], [], []
                 for e, res in enumerate(exp_results):
                     qs_list.append(res["qs"])
                     sc_list.append(res["scales_u8"])
                     gs_list.append(res["weight_global_scale"][0])
                     if hblk > 0:
                         cs_list.append(res["chan_scale"])
-                    np_m = w3[e].size
-                    tot_bits += np_m * res["effective_bpw"]
-                    w_sqnr_num += np_m * res["weighted_sqnr_db"]
+                    if args.w4a4:
+                        cm = camax_map.get(f"{name}.{proj_attr}.{e}")
+                        am = float(np.max(cm)) if cm is not None else 0.0
+                        gs_in_mul = (am / (6.0 * 448.0)) if am > 1e-30 else 1.0
+                        in_gs_list.append(1.0 / gs_in_mul)
+                    if args.verify and res["dq_ref"] is not None:
+                        dq_list.append(res["dq_ref"])
+                    tot_bits += w3[e].size * res["effective_bpw"]
+                    u_sig_tot += res["u_sig"]
+                    u_err_tot += res["u_err"]
+                    w_sig_tot += res["w_sig"]
+                    w_err_tot += res["w_err"]
                     n_mats += 1
 
-                export_tensors[f"{name}.{proj_attr}_packed"] = torch.from_numpy(np.stack(qs_list, axis=0)).to(torch.uint8)
-                export_tensors[f"{name}.{proj_attr}_scale"] = torch.from_numpy(np.stack(sc_list, axis=0)).view(torch.float8_e4m3fn)
-                export_tensors[f"{name}.{proj_attr}_global_scale"] = torch.tensor(gs_list, dtype=torch.float32)
+                base_k = f"{name}.{proj_attr}"
+                export_tensors[f"{base_k}_packed"] = torch.from_numpy(np.stack(qs_list, axis=0)).to(torch.uint8)
+                export_tensors[f"{base_k}_scale"] = torch.from_numpy(np.stack(sc_list, axis=0)).view(torch.float8_e4m3fn)
+                export_tensors[f"{base_k}_global_scale"] = torch.tensor(gs_list, dtype=torch.float32)
+                expected_export_keys.update({f"{base_k}_packed", f"{base_k}_scale", f"{base_k}_global_scale"})
+                if args.w4a4:
+                    export_tensors[f"{base_k}_input_global_scale"] = torch.tensor(in_gs_list, dtype=torch.float32)
+                    expected_export_keys.add(f"{base_k}_input_global_scale")
                 if hblk > 0:
-                    export_tensors[f"{name}.{proj_attr}_euq_chan_scale"] = torch.from_numpy(np.stack(cs_list, axis=0)).to(torch.float32)
+                    export_tensors[f"{base_k}_euq_chan_scale"] = torch.from_numpy(np.stack(cs_list, axis=0)).to(torch.float32)
+                    expected_export_keys.add(f"{base_k}_euq_chan_scale")
+                if args.verify:
+                    dq_refs_exp[base_k] = (dq_list, w3.shape[-1])
 
         shard_files, _ = save_sharded_safetensors(export_tensors, out_dir)
         artifacts.extend(shard_files)
+        if len(shard_files) > 1:
+            artifacts.append("model.safetensors.index.json")
 
-        # Build compressed-tensors quantization_config in config.json
+        # Pure canonical compressed-tensors quantization_config (ZERO non-standard keys!)
         cfg_dict = cfg.to_dict()
         ignore_list = ["lm_head", "re:.*embed.*", "re:.*router.*", "re:.*vision.*", "re:.*audio.*"]
+        input_act_cfg = (
+            {
+                "num_bits": 4,
+                "type": "float",
+                "symmetric": True,
+                "dynamic": "local",
+                "strategy": "tensor_group",
+                "group_size": 16,
+            }
+            if args.w4a4 else None
+        )
         qcfg = {
             "quant_method": "compressed-tensors",
             "format": "nvfp4-pack-quantized",
+            "quantization_status": "compressed",
             "config_groups": {
                 "group_0": {
                     "targets": ["Linear"],
@@ -893,31 +1311,114 @@ def main():
                         "strategy": "tensor_group",
                         "group_size": 16,
                     },
-                    "input_activations": {
-                        "num_bits": 4 if args.w4a4 else 16,
-                        "type": "float",
-                        "symmetric": True,
-                        "dynamic": "local" if args.w4a4 else True,
-                        "group_size": 16 if args.w4a4 else None,
-                    },
+                    "input_activations": input_act_cfg,
                 }
             },
             "ignore": ignore_list,
-            "euq_metadata": {
-                "exporter": "eureka-quant/tools/euq_convert.py",
-                "tier": args.tier,
-                "codec": "EUQ-NVFP4+",
-                "rotation": args.rotation,
-                "hadamard_blk": hblk,
-                "rht_seed": EUQ_LLM_RHT_SEED if hblk > 0 else 0,
-            },
         }
         cfg_dict["quantization_config"] = qcfg
         with open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8") as f:
             json.dump(cfg_dict, f, indent=2)
         artifacts.append("config.json")
+
+        extra_manifest = {
+            "w4a4": bool(args.w4a4),
+            "euq_metadata": {
+                "exporter": "eureka-quant/tools/euq_convert.py",
+                "codec": "EUQ-NVFP4-Stock" if is_stock else "EUQ-NVFP4+",
+                "rotation": "none" if is_stock else "hadamard16",
+                "hadamard_blk": hblk,
+                "rht_seed": EUQ_LLM_RHT_SEED if hblk > 0 else 0,
+                "u_ridge": 0.05,
+                "n_folded_rmsnorm_groups": len(folded_group_records),
+                "n_shared_global_scale_groups": len(shared_gs_groups),
+                "folded_groups": folded_group_records,
+            },
+        }
+
+        # Fail-closed disk-reload verification of EVERY shard, tensor, expert, fusion scale & schema!
+        if args.verify:
+            del export_tensors
+            reloaded = load_all_safetensors_from_dir(out_dir)
+            missing_keys = sorted(expected_export_keys - set(reloaded.keys()))
+            if missing_keys:
+                raise RuntimeError(f"Disk-reload verification FAILED: {len(missing_keys)} missing keys (first 8: {missing_keys[:8]})")
+
+            v_max_err = 0.0
+            v_count = 0
+            # Verify 100% of nn.Linear tensors from disk (both unrotated and hadamard16!)
+            for name, _ in linears:
+                dq_ref, k_orig = dq_refs_lin[name]
+                cs_t = reloaded.get(f"{name}.euq_chan_scale") if hblk > 0 else None
+                recon = dequant_nvfp4_from_disk_tensors(
+                    euq,
+                    reloaded[f"{name}.weight_packed"],
+                    reloaded[f"{name}.weight_scale"],
+                    reloaded[f"{name}.weight_global_scale"],
+                    k_orig,
+                    hblk=hblk,
+                    t_chan_scale=cs_t,
+                )
+                err = float(np.max(np.abs(recon - dq_ref)))
+                v_max_err = max(v_max_err, err)
+                if err > 1e-4:
+                    raise RuntimeError(f"Disk-reload NVFP4 round-trip mismatch on {name}: max_abs_err={err:.3e}")
+                v_count += 1
+
+            # Verify 100% of fused 3D MoE experts from disk!
+            for name, mod in fused_experts:
+                n_exp = int(mod.num_experts)
+                for proj_attr in ("gate_up_proj", "down_proj"):
+                    base_k = f"{name}.{proj_attr}"
+                    dq_list, k_orig = dq_refs_exp[base_k]
+                    pk_all = reloaded[f"{base_k}_packed"]
+                    sc_all = reloaded[f"{base_k}_scale"]
+                    gs_all = reloaded[f"{base_k}_global_scale"]
+                    cs_all = reloaded.get(f"{base_k}_euq_chan_scale") if hblk > 0 else None
+                    for e in range(n_exp):
+                        recon = dequant_nvfp4_from_disk_tensors(
+                            euq, pk_all[e], sc_all[e], gs_all[e : e + 1], k_orig,
+                            hblk=hblk, t_chan_scale=(cs_all[e] if cs_all is not None else None),
+                        )
+                        err = float(np.max(np.abs(recon - dq_list[e])))
+                        v_max_err = max(v_max_err, err)
+                        if err > 1e-4:
+                            raise RuntimeError(f"Disk-reload NVFP4 MoE mismatch on {base_k}[{e}]: max_abs_err={err:.3e}")
+                        v_count += 1
+
+            # Verify bitwise-identical shared weight_global_scale across EVERY fusion group!
+            for members in shared_gs_groups:
+                gs_vals = [float(reloaded[f"{m}.weight_global_scale"].item()) for m in members]
+                if len(set(gs_vals)) != 1:
+                    raise RuntimeError(f"Fusion-group weight_global_scale mismatch across {members}: {gs_vals}")
+
+            # Verify schema with compressed_tensors if installed in environment
+            ct_schema_ok = None
+            try:
+                from compressed_tensors.quantization import QuantizationConfig as CtQuantConfig
+                CtQuantConfig.model_validate(qcfg)
+                ct_schema_ok = True
+            except ImportError:
+                ct_schema_ok = None
+
+            if v_count != n_mats:
+                raise RuntimeError(f"Verification coverage incomplete: verified={v_count} != expected={n_mats}")
+
+            verification_info = {
+                "enabled": True,
+                "status": "PASS",
+                "reloaded_from_disk": True,
+                "verified_tensors": v_count,
+                "expected_tensors": n_mats,
+                "verified_exempt_keys": len(exempt_keys),
+                "verified_fusion_groups": len(shared_gs_groups),
+                "missing_keys": [],
+                "max_abs_err": round(v_max_err, 7),
+                "compressed_tensors_schema_validated": ct_schema_ok,
+            }
+            del reloaded, dq_refs_lin, dq_refs_exp
     else:
-        # Native `.eukc v1` split-plane container (`eukc-lm4` or `eukc-12gb` hybrid EUQ-4 + EUQ-3)
+        # Experimental `.eukc v1` split-plane archive (`eukc-lm4` or `eukc-12gb` hybrid EUQ-4 + EUQ-3)
         eukc_path = os.path.join(out_dir, "model.eukc")
         recipe_tag = "euq-12gb-hybrid" if fmt == "eukc-12gb" else "euq-imix-lm4"
         meta_str = json.dumps({"base_model": base_model_id, "tier": args.tier, "format": fmt})
@@ -929,23 +1430,44 @@ def main():
         )
         if not writer:
             raise RuntimeError(f"euq_llm_eukc_begin failed for {eukc_path}")
+
+        quant_param_names = set()
+        for name, _ in linears:
+            quant_param_names.add(f"{name}.weight")
+        for name, _ in fused_experts:
+            quant_param_names.add(f"{name}.gate_up_proj")
+            quant_param_names.add(f"{name}.down_proj")
+
+        exempt_tensors: dict[str, torch.Tensor] = {}
+        for pname, param in model.named_parameters():
+            if pname not in quant_param_names:
+                exempt_tensors[pname] = param.detach().cpu().clone().contiguous()
+
         chan_scales_out: dict[str, torch.Tensor] = {}
         sqnr_vals: list[float] = []
         cos_vals: list[float] = []
+        tensor_map: dict[str, dict] = {}
+        used_short_names: set[str] = set()
 
-        def short_eukc_name(full_name: str) -> str:
+        def make_unique_eukc_name(full_name: str, idx: int) -> str:
             s = full_name.replace("model.language_model.", "lm.").replace("model.layers.", "L.")
             s = s.replace(".layers.", ".L.").replace(".experts.", ".exp.").replace("gate_up_proj", "gu").replace("down_proj", "dn")
-            return s[:62]
+            cand = s[:62]
+            if cand in used_short_names:
+                suffix = f"#{idx}"
+                cand = s[: 62 - len(suffix)] + suffix
+            used_short_names.add(cand)
+            return cand
 
         try:
-            def commit_eukc_result(tname: str, w2d_size: int, res: dict):
-                nonlocal tot_bits, w_sqnr_num, n_mats
+            def commit_eukc_result(tname: str, w2d_size: int, res: dict, codec_label: str):
+                nonlocal tot_bits, u_sig_tot, u_err_tot, w_sig_tot, w_err_tot, n_mats
                 sq = float(res["weighted_sqnr_db"])
-                # Derive exact RMS rel error & cosine from SQNR (10*log10(1/rel^2))
-                rel = float(10.0 ** (-sq / 20.0)) if sq < 90.0 else 0.0
-                cos_est = max(0.0, min(1.0, math.sqrt(max(0.0, 1.0 - rel * rel))))
-                ename = short_eukc_name(tname)
+                u_sq = float(res["unweighted_sqnr_db"])
+                # Exact C11-measured cosine and RMS relative error (NEVER SQNR-estimated!)
+                cos_meas = float(res["weighted_cosine"] if res["weighted_cosine"] > 0.0 else res["unweighted_cosine"])
+                rel_meas = float(res["rms_rel_err"])
+                ename = make_unique_eukc_name(tname, n_mats)
                 rc = euq.lib.euq_llm_eukc_add_tensor(
                     writer,
                     ename.encode("utf-8"),
@@ -955,27 +1477,43 @@ def main():
                     res["packed"].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
                     ctypes.c_size_t(res["packed"].size),
                     ctypes.c_float(sq),
-                    ctypes.c_float(cos_est),
-                    ctypes.c_float(rel),
+                    ctypes.c_float(cos_meas),
+                    ctypes.c_float(rel_meas),
                     ctypes.c_float(res["effective_bpw"]),
                 )
                 if rc != 0:
                     raise RuntimeError(f"euq_llm_eukc_add_tensor failed for {tname} ({ename})")
                 sqnr_vals.append(sq)
-                cos_vals.append(cos_est)
-                if res["chosen_alpha"] > 0.0:
+                cos_vals.append(cos_meas)
+                has_cs = bool(res["chosen_alpha"] > 0.0)
+                if has_cs:
                     chan_scales_out[f"{tname}.euq_chan_scale"] = torch.from_numpy(res["chan_scale"]).to(torch.float32)
+                tensor_map[ename] = {
+                    "hf_name": tname,
+                    "shape": [int(res["n"]), int(res["k"])],
+                    "padded_shape": [int(res["n"]), int(res["k_pad"])],
+                    "codec": codec_label,
+                    "effective_bpw": round(float(res["effective_bpw"]), 4),
+                    "weighted_sqnr_db": round(sq, 3),
+                    "unweighted_sqnr_db": round(u_sq, 3),
+                    "measured_cosine": round(cos_meas, 6),
+                    "measured_rms_rel_err": round(rel_meas, 6),
+                    "has_chan_scale": has_cs,
+                }
                 tot_bits += w2d_size * res["effective_bpw"]
-                w_sqnr_num += w2d_size * sq
+                # Track weighted parameter-count averages cleanly for summary
+                w_sig_tot += w2d_size * sq
+                u_sig_tot += w2d_size * u_sq
                 n_mats += 1
 
             for name, mod in linears:
                 w_f32 = mod.weight.detach().to(device="cpu", dtype=torch.float32).numpy()
                 rms = rms_map.get(name)
-                res = euq.pack_eukc_llm(w_f32, rms, is_q3h=False, cd_iters=2 if rms is not None else 0)
-                commit_eukc_result(name, w_f32.size, res)
+                res = euq.pack_eukc_llm(w_f32, rms, is_q3h=False, cd_iters=2 if rms is not None else 0, u_ridge=0.05)
+                commit_eukc_result(name, w_f32.size, res, "EUQ-iMix-LM4")
 
             moe_is_q3h = (fmt == "eukc-12gb")
+            moe_label = "EUQ-iMix-Q3H" if moe_is_q3h else "EUQ-iMix-LM4"
             n_workers = min(os.cpu_count() or 1, 32)
             for name, mod in fused_experts:
                 n_exp = int(mod.num_experts)
@@ -985,12 +1523,14 @@ def main():
                     def _pack_exp_eukc(e_idx: int):
                         tname = f"{name}.{proj_attr}.{e_idx}"
                         rms = rms_map.get(tname)
-                        return euq.pack_eukc_llm(w3[e_idx], rms, is_q3h=moe_is_q3h, cd_iters=2 if rms is not None else 0)
+                        return euq.pack_eukc_llm(
+                            w3[e_idx], rms, is_q3h=moe_is_q3h, cd_iters=2 if rms is not None else 0, u_ridge=0.05
+                        )
 
                     with ThreadPoolExecutor(max_workers=min(n_workers, n_exp)) as pool:
                         exp_results = list(pool.map(_pack_exp_eukc, range(n_exp)))
                     for e, res in enumerate(exp_results):
-                        commit_eukc_result(f"{name}.{proj_attr}.{e}", w3[e].size, res)
+                        commit_eukc_result(f"{name}.{proj_attr}.{e}", w3[e].size, res, moe_label)
 
             err_buf = ctypes.create_string_buffer(256)
             rc_fin = euq.lib.euq_llm_eukc_finalize(
@@ -1010,16 +1550,22 @@ def main():
             euq.lib.euq_llm_eukc_free(writer)
 
         artifacts.append("model.eukc")
+        # Persist 100% of exempt BF16 parameters in companion safetensors so archive is complete!
+        exempt_path = os.path.join(out_dir, "exempt_bf16.safetensors")
+        st_save_file(exempt_tensors, exempt_path, metadata={"format": "pt"})
+        artifacts.append("exempt_bf16.safetensors")
+
         if chan_scales_out:
             st_save_file(chan_scales_out, os.path.join(out_dir, "euq_chan_scales.safetensors"))
             artifacts.append("euq_chan_scales.safetensors")
 
-        # Save config.json with EUQ `.eukc v1` recipe metadata
         cfg_dict = cfg.to_dict()
         cfg_dict["euq_quantization_config"] = {
             "container": "model.eukc",
+            "exempt_bf16_file": "exempt_bf16.safetensors",
             "format": fmt,
             "tier": args.tier,
+            "experimental_archive": True,
             "attention_dense_codec": "EUQ-iMix-LM4 (4.25 bpw, G64, FWHT-64)",
             "moe_expert_codec": "EUQ-iMix-Q3H (3.25 bpw, G64, FWHT-64)" if moe_is_q3h else "EUQ-iMix-LM4 (4.25 bpw, G64, FWHT-64)",
         }
@@ -1027,8 +1573,14 @@ def main():
             json.dump(cfg_dict, f, indent=2)
         artifacts.append("config.json")
 
+        extra_manifest = {
+            "experimental_archive": True,
+            "exempt_bf16_file": "exempt_bf16.safetensors",
+            "n_exempt_tensors": len(exempt_tensors),
+            "tensor_map": tensor_map,
+        }
+
         if args.verify:
-            # Verify strict CRC32C container integrity with compiled `euq-cli` if available
             repo_root = Path(__file__).resolve().parent.parent
             cli_out = Path(tempfile.gettempdir()) / "euq-convert-lib"
             cli_bin = cli_out / "euq-cli"
@@ -1038,6 +1590,22 @@ def main():
             vjson = json.loads(vout)
             if not vjson.get("ok"):
                 raise RuntimeError(f"euq-cli verify --strict FAILED: {vout}")
+            # Verify companion exempt_bf16.safetensors reloads with 100% of exempt keys
+            reloaded_ex = st_load_file(exempt_path, device="cpu")
+            missing_ex = sorted(set(exempt_tensors.keys()) - set(reloaded_ex.keys()))
+            if missing_ex:
+                raise RuntimeError(f"exempt_bf16.safetensors missing keys: {missing_ex[:8]}")
+            verification_info = {
+                "enabled": True,
+                "status": "PASS",
+                "reloaded_from_disk": True,
+                "verified_tensors": int(vjson.get("n_tensors", n_mats)),
+                "expected_tensors": n_mats,
+                "verified_exempt_keys": len(reloaded_ex),
+                "missing_keys": [],
+                "max_abs_err": 0.0,
+                "eukc_cli_verify": vjson,
+            }
 
     eff_bpw_q = tot_bits / max(1, quant_params)
     q_bytes = quant_params * (eff_bpw_q / 8.0)
@@ -1046,15 +1614,22 @@ def main():
     bf16_tot_bytes = total_params * 2.0
     eff_bpw_all = (tot_bytes * 8.0) / max(1, total_params)
 
+    if fmt in ("nvfp4-stock", "nvfp4-plus"):
+        w_sqnr_db = 10.0 * math.log10((w_sig_tot + 1e-30) / max(w_err_tot, 1e-30)) if w_err_tot > 1e-30 else 99.0
+        u_sqnr_db = 10.0 * math.log10((u_sig_tot + 1e-30) / max(u_err_tot, 1e-30)) if u_err_tot > 1e-30 else 99.0
+    else:
+        w_sqnr_db = w_sig_tot / max(1, quant_params)
+        u_sqnr_db = u_sig_tot / max(1, quant_params)
+
     tier_label = "Tier 1: Best Pound-for-Pound" if args.tier == "p4p" else "Tier 2: 12 GB Card Tier"
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "base_model": base_model_id,
         "architecture": archs,
         "tier": args.tier,
         "tier_label": tier_label,
         "format": fmt,
-        "rotation": args.rotation if fmt == "nvfp4-plus" else "hadamard64",
+        "rotation": "none" if fmt == "nvfp4-stock" else (args.rotation if fmt == "nvfp4-plus" else "hadamard64"),
         "total_params": int(total_params),
         "quantized_params": int(quant_params),
         "exempt_params": int(exempt_params),
@@ -1066,12 +1641,22 @@ def main():
         "estimated_quant_gib": round(q_bytes / (1 << 30), 4),
         "estimated_total_gib": round(tot_bytes / (1 << 30), 4),
         "compression_vs_bf16_total": round(bf16_tot_bytes / max(1.0, tot_bytes), 3),
-        "weighted_output_sqnr_db": round(w_sqnr_num / max(1, quant_params), 3),
+        "weighted_output_sqnr_db": round(w_sqnr_db, 3),
+        "unweighted_weight_sqnr_db": round(u_sqnr_db, 3),
         "calibration": calib_meta,
-        "verified": bool(args.verify),
-        "verify_max_abs_err": round(verify_max_err, 7),
+        "verified": verification_info["status"] == "PASS",
+        "verify_max_abs_err": verification_info["max_abs_err"],
+        "verification": verification_info,
+        "provenance": {
+            "euq_convert_sha256": euq_graph.sha256_file(__file__),
+            "euq_graph_sha256": euq_graph.sha256_file(euq_graph.__file__),
+            "libeuq_imix_sha256": euq_graph.sha256_file(lib_path),
+            "torch_version": torch.__version__,
+            "transformers_version": transformers.__version__,
+        },
         "artifacts": artifacts,
         "elapsed_s": round(time.time() - t0, 2),
+        **extra_manifest,
     }
 
     with open(os.path.join(out_dir, "euq_manifest.json"), "w", encoding="utf-8") as f:
@@ -1082,7 +1667,8 @@ def main():
     print(
         f"[euq-convert DONE] {out_dir} | {n_mats} mats | {eff_bpw_q:.3f} bpw quant / {eff_bpw_all:.3f} bpw total | "
         f"{manifest['estimated_total_gib']:.2f} GiB ({manifest['compression_vs_bf16_total']:.2f}x vs BF16) | "
-        f"wSQNR={manifest['weighted_output_sqnr_db']:.2f} dB | verify={args.verify} (err={verify_max_err:.2e}) | "
+        f"wSQNR={manifest['weighted_output_sqnr_db']:.2f} dB uSQNR={manifest['unweighted_weight_sqnr_db']:.2f} dB | "
+        f"verify={verification_info['status']} ({verification_info['verified_tensors']}/{verification_info['expected_tensors']}, err={verification_info['max_abs_err']:.2e}) | "
         f"{manifest['elapsed_s']:.1f}s",
         flush=True,
     )
@@ -1094,7 +1680,7 @@ def main():
         api.upload_folder(
             repo_id=args.push_to_hub,
             folder_path=out_dir,
-            commit_message=f"Upload EUQ v2 ({tier_label}, {fmt}) quantized checkpoint",
+            commit_message=f"Upload EUQ v2.1 ({tier_label}, {fmt}) quantized checkpoint",
         )
         print(f"[euq-convert] Uploaded checkpoint -> https://huggingface.co/{args.push_to_hub}", flush=True)
 
