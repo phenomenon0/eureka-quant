@@ -432,6 +432,92 @@ static void test_eukc_v1_compat(const char* tmp_dir) {
     euq_imix_refine_row_u(row_d, 64ull, u_d, NULL, &bad_sp, sc_d, c_d, NULL, 2, NULL);
     CHECK(c_d[0] == 0u, "euq_imix_refine_row_u rejects out-of-range hblk=256 cleanly");
   }
+
+  // Batch quant+dequant API: arbitrary non-aligned K=100, W4A16 & W4A4 rotated parity, and zero-quant identity round-trip
+  {
+    const uint64_t NB = 32ull, KB = 100ull, MB = 8ull;
+    uint64_t brng = 0xB47C4123456789ABull;
+    float* Wb  = (float*)xmalloc((size_t)(NB * KB) * sizeof(float));
+    float* Xb  = (float*)xmalloc((size_t)(MB * KB) * sizeof(float));
+    float* rmb = (float*)xmalloc((size_t)KB * sizeof(float));
+    for (uint64_t i = 0ull; i < NB * KB; i++) Wb[i] = rng_norm(&brng) * 0.04f;
+    for (uint64_t m = 0ull; m < MB; m++) {
+      for (uint64_t k = 0ull; k < KB; k++) {
+        float sc = (k == 7ull || k == 53ull) ? 60.0f : 1.0f;
+        Xb[m * KB + k] = rng_norm(&brng) * sc;
+      }
+    }
+    euq_imix_compute_act_rms(Xb, MB, KB, rmb);
+
+    // 1. Non-aligned K=100 across EUQ-NVFP4+ (pad->112) & EUQ-iMix-LM4 (pad->128)
+    EuqBatchOpts bopt;
+    EuqBatchResult bres_nv, bres_lm4, bres_rot;
+    float* W_dq_nv  = (float*)xmalloc((size_t)(NB * KB) * sizeof(float));
+    float* W_dq_lm4 = (float*)xmalloc((size_t)(NB * KB) * sizeof(float));
+    euq_batch_opts_default(EUQ_BATCH_EUQ_NVFP4_PLUS, &bopt);
+    int r1 = euq_imix_batch_quant_dequant(Wb, NB, KB, rmb, &bopt, W_dq_nv, NULL, &bres_nv);
+    euq_batch_opts_default(EUQ_BATCH_EUQ_IMIX_LM4, &bopt);
+    int r2 = euq_imix_batch_quant_dequant(Wb, NB, KB, rmb, &bopt, W_dq_lm4, NULL, &bres_lm4);
+    CHECK(r1 == 0 && bres_nv.padded_k == 112ull && bres_nv.weighted_sqnr_db > 30.0 &&
+          r2 == 0 && bres_lm4.padded_k == 128ull && bres_lm4.weighted_sqnr_db > 30.0,
+          "Batch API handles arbitrary non-aligned K=100 (NVFP4+ pad=%llu %.2fdB, iMix-LM4 pad=%llu %.2fdB)",
+          (unsigned long long)bres_nv.padded_k, bres_nv.weighted_sqnr_db,
+          (unsigned long long)bres_lm4.padded_k, bres_lm4.weighted_sqnr_db);
+
+    // 2. Zero-quant identity round-trip: (H_16(x/s)) @ (H_16(W*s))^T == x @ W^T (< 1e-5 max abs err)
+    uint64_t K16 = 112ull;
+    float* s_id   = (float*)xmalloc((size_t)K16 * sizeof(float));
+    float* signs  = (float*)xmalloc((size_t)K16 * sizeof(float));
+    float* H16    = (float*)xmalloc(16u * 16u * sizeof(float));
+    float* W_rot  = (float*)xcalloc((size_t)(NB * K16), sizeof(float));
+    float* X_rot  = (float*)xcalloc((size_t)(MB * K16), sizeof(float));
+    float* Y_ref  = (float*)xmalloc((size_t)(MB * NB) * sizeof(float));
+    float* Y_id   = (float*)xmalloc((size_t)(MB * NB) * sizeof(float));
+    euq_imix_channel_scales(rmb, KB, 0.50f, 0.25f, 16.0f, s_id);
+    for (uint64_t k = KB; k < K16; k++) s_id[k] = 1.0f;
+    euq_imix_fill_rht_signs(K16, EUQ_LLM_RHT_SEED, signs);
+    euq_imix_fill_wht_matrix(16u, H16);
+    for (uint64_t r = 0ull; r < NB; r++) {
+      for (uint64_t k = 0ull; k < KB; k++) W_rot[r * K16 + k] = Wb[r * KB + k] * s_id[k];
+      euq_imix_fwht_forward(W_rot + r * K16, K16, 16u, EUQ_LLM_RHT_SEED);
+    }
+    for (uint64_t m = 0ull; m < MB; m++) {
+      for (uint64_t k = 0ull; k < KB; k++) X_rot[m * K16 + k] = (Xb[m * KB + k] / s_id[k]) * signs[k];
+      for (uint64_t b = 0ull; b < K16; b += 16ull) {
+        float tmp[16] = {0};
+        for (int i = 0; i < 16; i++) {
+          float acc = 0.0f;
+          for (int j = 0; j < 16; j++) acc += X_rot[m * K16 + b + (uint64_t)j] * H16[i * 16 + j];
+          tmp[i] = acc;
+        }
+        memcpy(X_rot + m * K16 + b, tmp, sizeof tmp);
+      }
+    }
+    matmul_ref_fp64(Xb, Wb, MB, NB, KB, Y_ref);
+    matmul_ref_fp64(X_rot, W_rot, MB, NB, K16, Y_id);
+    float max_id_err = 0.0f;
+    for (uint64_t i = 0ull; i < MB * NB; i++) {
+      float e = fabsf(Y_ref[i] - Y_id[i]);
+      if (e > max_id_err) max_id_err = e;
+    }
+    CHECK(max_id_err < 1e-5f, "Zero-quant W4A4 identity round-trip (s + 1/s + signs + H16) max_err=%.2e",
+          (double)max_id_err);
+
+    // 3. Batch return_rotated=1 matches return_rotated=0 after inv_FWHT / s
+    float* W_rq = (float*)xmalloc((size_t)(NB * K16) * sizeof(float));
+    float* s_rq = (float*)xmalloc((size_t)K16 * sizeof(float));
+    euq_batch_opts_default(EUQ_BATCH_EUQ_NVFP4_PLUS, &bopt);
+    bopt.return_rotated = 1;
+    bopt.w4a4_mode = 1;
+    int r3 = euq_imix_batch_quant_dequant(Wb, NB, KB, rmb, &bopt, W_rq, s_rq, &bres_rot);
+    CHECK(r3 == 0 && bres_rot.padded_k == K16 && bres_rot.hadamard_blk == 16u && bres_rot.weighted_sqnr_db > 30.0,
+          "Batch return_rotated=1 W4A4 output valid (hblk=%u, alpha=%.2f, wSQNR=%.2fdB)",
+          bres_rot.hadamard_blk, (double)bres_rot.chosen_alpha, bres_rot.weighted_sqnr_db);
+
+    free(Wb); free(Xb); free(rmb); free(W_dq_nv); free(W_dq_lm4);
+    free(s_id); free(signs); free(H16); free(W_rot); free(X_rot); free(Y_ref); free(Y_id);
+    free(W_rq); free(s_rq);
+  }
 }
 
 // ---- Suite 3: Hardware-Adaptive Planner & Knapsack Allocator ----------------

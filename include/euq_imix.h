@@ -167,6 +167,55 @@ typedef struct EuqImatrix {
 int  euq_imatrix_load(const char* path, EuqImatrix* out, char* err, size_t err_cap);
 void euq_imatrix_free(EuqImatrix* im);
 
+// ---- Fast OpenMP Batch Matrix Quantize + Dequantize API ---------------------
+// Exposes the exact compiled C11 `eureka-quant` codecs to Python/C benchmark
+// harnesses with OpenMP row parallelism, arbitrary-K tail padding, and both
+// W4A16 (`return_rotated=0`) and Blackwell W4A4 (`return_rotated=1`) outputs.
+typedef enum EuqBatchCodec {
+  EUQ_BATCH_NVFP4_RTN      = 0, // Stock RTN NVFP4 (4.50 bpw, g=16 E2M1 + UE4M3FN)
+  EUQ_BATCH_NVFP4_46       = 1, // Published NVFP4 4/6 (4.50 bpw, g=16)
+  EUQ_BATCH_EUQ_NVFP4_PLUS = 2, // EUQ-NVFP4+ (4.50 bpw, iMix + FWHT-16/64 + UE4M3FN + iMix-CD)
+  EUQ_BATCH_EUQ_LM4        = 3, // Plain EUQ-LM4 (4.25 bpw, Block-FWHT-64 + LM4, zero calib)
+  EUQ_BATCH_EUQ_IMIX_LM4   = 4, // EUQ-iMix-LM4 (4.25 bpw, iMix + Block-FWHT-64 + LM4 + iMix-CD)
+  EUQ_BATCH_EUQ_IMIX_Q3H   = 5, // EUQ-iMix-Q3H (3.25 bpw, iMix + Block-FWHT-64 + LM3 + iMix-CD)
+  EUQ_BATCH_EUQ_IMIX_Q25H  = 6, // EUQ-iMix-Q25H (2.75 bpw, iMix + Block-FWHT-64 + DUAL25 + iMix-CD)
+} EuqBatchCodec;
+
+typedef struct EuqBatchOpts {
+  EuqBatchCodec codec;
+  uint32_t      hadamard_blk;   // 0 => default (16 for EUQ_NVFP4_PLUS, 64 for LLM codecs, 0 for RTN/4-6)
+  uint32_t      rht_seed;       // 0 => EUQ_LLM_RHT_SEED
+  int           w4a4_mode;      // 1 => optimize alpha for Blackwell W4A4 activations
+  int           return_rotated; // 0 => W_dq[N,K] original space; 1 => W_rot_q[N,padded_k] rotated+scaled
+  float         alpha_override; // < 0 => auto grid-search; >= 0 => fixed alpha
+  float         s_min;          // <= 0 => default 0.25f
+  float         s_max;          // <= 0 => default 16.0f
+  int           cd_iters;       // < 0 => default (2); 0 => disable CD
+  float         u_ridge;        // < 0 => default 0.05f (ridge fraction of mean u_eff)
+  int           n_threads;      // <= 0 => OpenMP default
+} EuqBatchOpts;
+
+typedef struct EuqBatchResult {
+  uint64_t padded_k;
+  uint32_t hadamard_blk;
+  uint32_t rht_seed;
+  float    global_scale;
+  float    chosen_alpha;
+  double   effective_bpw;
+  double   weighted_sqnr_db;
+  double   unweighted_sqnr_db;
+} EuqBatchResult;
+
+void     euq_batch_opts_default(EuqBatchCodec codec, EuqBatchOpts* opts);
+uint64_t euq_batch_padded_k(EuqBatchCodec codec, uint32_t hadamard_blk, uint64_t K);
+int      euq_imix_fill_rht_signs(uint64_t K, uint32_t seed, float* out_signs);
+int      euq_imix_fill_wht_matrix(uint32_t B, float* out_W);
+
+int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
+                                 const float* act_rms, const EuqBatchOpts* opts,
+                                 float* W_dq_out, float* out_chan_scale,
+                                 EuqBatchResult* out_res);
+
 #ifdef __cplusplus
 }
 #endif

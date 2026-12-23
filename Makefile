@@ -14,9 +14,13 @@ CFLAGS_COMMON := -std=c11 -Iinclude -Wall -Wextra -Werror
 ifeq ($(UNAME_S),Darwin)
   LDFLAGS_COMMON := -lm -lpthread
   ASAN_ENV := ASAN_OPTIONS=detect_leaks=0
+  SHLIB_EXT := dylib
+  SHLIB_OMP :=
 else
   LDFLAGS_COMMON := -lm -ldl -lpthread
   ASAN_ENV := ASAN_OPTIONS=detect_leaks=1
+  SHLIB_EXT := so
+  SHLIB_OMP := -fopenmp
 endif
 
 CORE_SRCS := src/euq_llm.c src/euq_dit.c src/euq_mm.c src/euq_imix.c src/euq_planner.c
@@ -24,7 +28,7 @@ CLI_SRCS := src/euq_cli.c $(CORE_SRCS)
 REPACK_SRCS := src/euq_inkling_repack.c src/euq_llm.c src/euq_imix.c src/vendor/clef3/json.c
 IMIX_TEST_SRCS := tests/test_euq_imix.c src/euq_imix.c src/euq_planner.c src/euq_llm.c src/vendor/clef3/json.c
 
-.PHONY: all build check-out test-c test-gcc test-asan test-metal test-lean verify clean
+.PHONY: all build lib-imix check-out test-c test-gcc test-asan test-metal test-lean verify clean
 
 all: build
 
@@ -41,6 +45,12 @@ build: check-out
 	@mkdir -p "$(OUT)"
 	$(CC) $(CFLAGS_COMMON) -O2 $(CLI_SRCS) $(LDFLAGS_COMMON) -o "$(OUT)/euq-cli"
 	$(CC) $(CFLAGS_COMMON) -O2 $(REPACK_SRCS) $(LDFLAGS_COMMON) -o "$(OUT)/euq-inkling-repack"
+
+lib-imix: check-out
+	@mkdir -p "$(OUT)"
+	$(CC) $(CFLAGS_COMMON) -O3 -fPIC -shared $(SHLIB_OMP) \
+	  src/euq_imix.c src/euq_llm.c -lm -lpthread -o "$(OUT)/libeuq_imix.$(SHLIB_EXT)"
+	@ls -lh "$(OUT)/libeuq_imix.$(SHLIB_EXT)"
 
 test-c: check-out
 	@mkdir -p "$(OUT)/bin" "$(OUT)/tmp_llm" "$(OUT)/tmp_mm" "$(OUT)/tmp_imix"

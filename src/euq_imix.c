@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 // ---- Exact OCP FP4 E2M1 & FP8 E4M3FN Tables ---------------------------------
 
@@ -1850,4 +1853,351 @@ void euq_imatrix_free(EuqImatrix* im) {
   free(im->moe_dn_u);
   free(im->unemb_u);
   memset(im, 0, sizeof *im);
+}
+
+// ---- Fast OpenMP Batch Matrix Quantize + Dequantize API ---------------------
+
+static uint32_t batch_resolve_hblk(EuqBatchCodec codec, uint32_t req) {
+  if (codec == EUQ_BATCH_NVFP4_RTN || codec == EUQ_BATCH_NVFP4_46) return 0u;
+  if (codec == EUQ_BATCH_EUQ_NVFP4_PLUS) {
+    if (req == 16u || req == 64u || req == 128u) return req;
+    return 16u;
+  }
+  if (req == 64u || req == 128u) return req;
+  return 64u;
+}
+
+static uint32_t batch_resolve_align(EuqBatchCodec codec, uint32_t hblk) {
+  if (codec <= EUQ_BATCH_EUQ_NVFP4_PLUS) {
+    return (hblk > 16u) ? hblk : 16u;
+  }
+  return (hblk > 64u) ? hblk : 64u;
+}
+
+void euq_batch_opts_default(EuqBatchCodec codec, EuqBatchOpts* opts) {
+  if (!opts) return;
+  memset(opts, 0, sizeof *opts);
+  opts->codec          = codec;
+  opts->hadamard_blk   = batch_resolve_hblk(codec, 0u);
+  opts->rht_seed       = EUQ_LLM_RHT_SEED;
+  opts->w4a4_mode      = 0;
+  opts->return_rotated = 0;
+  opts->alpha_override = (codec == EUQ_BATCH_EUQ_NVFP4_PLUS ||
+                          codec == EUQ_BATCH_EUQ_IMIX_LM4 ||
+                          codec == EUQ_BATCH_EUQ_IMIX_Q3H ||
+                          codec == EUQ_BATCH_EUQ_IMIX_Q25H) ? -1.0f : 0.0f;
+  opts->s_min          = 0.25f;
+  opts->s_max          = 16.0f;
+  opts->cd_iters       = (codec == EUQ_BATCH_EUQ_NVFP4_PLUS ||
+                          codec == EUQ_BATCH_EUQ_IMIX_LM4 ||
+                          codec == EUQ_BATCH_EUQ_IMIX_Q3H ||
+                          codec == EUQ_BATCH_EUQ_IMIX_Q25H) ? 2 : 0;
+  opts->u_ridge        = 0.05f;
+  opts->n_threads      = 0;
+}
+
+uint64_t euq_batch_padded_k(EuqBatchCodec codec, uint32_t hadamard_blk, uint64_t K) {
+  if (K == 0ull) return 0ull;
+  uint32_t hb = batch_resolve_hblk(codec, hadamard_blk);
+  uint32_t al = batch_resolve_align(codec, hb);
+  return ((K + (uint64_t)al - 1ull) / (uint64_t)al) * (uint64_t)al;
+}
+
+int euq_imix_fill_rht_signs(uint64_t K, uint32_t seed, float* out_signs) {
+  if (!out_signs || K == 0ull) return -1;
+  uint32_t sd = seed ? seed : EUQ_LLM_RHT_SEED;
+  for (uint64_t k = 0ull; k < K; k++) {
+    out_signs[k] = euq_rht_sign((uint32_t)k, sd);
+  }
+  return 0;
+}
+
+int euq_imix_fill_wht_matrix(uint32_t B, float* out_W) {
+  if (!out_W || (B != 16u && B != 64u && B != 128u)) return -1;
+  float* wm = build_wht_matrix(B);
+  if (!wm) return -1;
+  memcpy(out_W, wm, (size_t)B * (size_t)B * sizeof(float));
+  free(wm);
+  return 0;
+}
+
+int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
+                                 const float* act_rms, const EuqBatchOpts* opts_in,
+                                 float* W_dq_out, float* out_chan_scale,
+                                 EuqBatchResult* out_res) {
+  if (!W_f32 || !W_dq_out || N == 0ull || K == 0ull) return -1;
+
+  EuqBatchOpts opts;
+  if (opts_in) opts = *opts_in;
+  else euq_batch_opts_default(EUQ_BATCH_EUQ_NVFP4_PLUS, &opts);
+
+  if (opts.codec < EUQ_BATCH_NVFP4_RTN || opts.codec > EUQ_BATCH_EUQ_IMIX_Q25H) return -1;
+  if (check_finite_array(W_f32, (size_t)(N * K)) != 0) return -1;
+  if (act_rms && check_valid_rms(act_rms, (size_t)K) != 0) return -1;
+
+  uint32_t hblk  = batch_resolve_hblk(opts.codec, opts.hadamard_blk);
+  uint32_t seed  = opts.rht_seed ? opts.rht_seed : EUQ_LLM_RHT_SEED;
+  float    s_min = (opts.s_min > 0.0f) ? opts.s_min : 0.25f;
+  float    s_max = (opts.s_max >= s_min) ? opts.s_max : 16.0f;
+  int      cd_it = (opts.cd_iters >= 0) ? opts.cd_iters :
+                   ((opts.codec == EUQ_BATCH_EUQ_NVFP4_PLUS ||
+                     opts.codec == EUQ_BATCH_EUQ_IMIX_LM4 ||
+                     opts.codec == EUQ_BATCH_EUQ_IMIX_Q3H ||
+                     opts.codec == EUQ_BATCH_EUQ_IMIX_Q25H) ? 2 : 0);
+  float    ridge = (opts.u_ridge >= 0.0f) ? opts.u_ridge : 0.05f;
+  uint64_t K_pad = euq_batch_padded_k(opts.codec, hblk, K);
+  int      is_nv = (opts.codec <= EUQ_BATCH_EUQ_NVFP4_PLUS);
+  int      use_cal = (act_rms != NULL) &&
+                     (opts.codec == EUQ_BATCH_EUQ_NVFP4_PLUS ||
+                      opts.codec == EUQ_BATCH_EUQ_IMIX_LM4 ||
+                      opts.codec == EUQ_BATCH_EUQ_IMIX_Q3H ||
+                      opts.codec == EUQ_BATCH_EUQ_IMIX_Q25H);
+
+  // Build padded act_rms (0.0 on pad cols so median & error are unaffected)
+  float* rms_pad = NULL;
+  if (use_cal) {
+    rms_pad = (float*)calloc((size_t)K_pad, sizeof(float));
+    if (!rms_pad) return -1;
+    memcpy(rms_pad, act_rms, (size_t)K * sizeof(float));
+  }
+
+  // Optional tiny sampled padded matrix when K != K_pad for alpha search
+  float*   W_samp = NULL;
+  uint64_t n_samp = (N < 32ull) ? N : 32ull;
+  if (use_cal && K_pad != K && opts.alpha_override < 0.0f) {
+    W_samp = (float*)calloc((size_t)(n_samp * K_pad), sizeof(float));
+    if (!W_samp) { free(rms_pad); return -1; }
+    uint64_t stride = N / n_samp;
+    if (stride == 0ull) stride = 1ull;
+    for (uint64_t si = 0ull; si < n_samp; si++) {
+      memcpy(W_samp + (size_t)si * (size_t)K_pad,
+             W_f32  + (size_t)(si * stride) * (size_t)K,
+             (size_t)K * sizeof(float));
+    }
+  }
+
+  float* W_mat = (hblk > 0u && use_cal && cd_it > 0) ? build_wht_matrix(hblk) : NULL;
+
+  // Build matching LLM spec when codec is EUQ-LM4 / iMix-LM4 / iMix-Q3H / iMix-Q25H
+  EuqLlmSpec llm_spec;
+  memset(&llm_spec, 0, sizeof llm_spec);
+  if (!is_nv) {
+    llm_spec.group_size   = 64u;
+    llm_spec.hadamard_blk = hblk;
+    llm_spec.rht_seed     = seed;
+    llm_spec.flags        = EUQ_TFLAG_SPLIT_PLANE | EUQ_TFLAG_WARP_SWIZZLE | EUQ_TFLAG_HADAMARD;
+    if (opts.codec == EUQ_BATCH_EUQ_LM4 || opts.codec == EUQ_BATCH_EUQ_IMIX_LM4) {
+      llm_spec.fmt         = EUQ_FMT_NF4_PRMT;
+      llm_spec.codebook_id = EUQ_CB_LM4;
+    } else if (opts.codec == EUQ_BATCH_EUQ_IMIX_Q3H) {
+      llm_spec.fmt         = EUQ_FMT_Q3H;
+      llm_spec.codebook_id = EUQ_CB_LM3;
+    } else {
+      llm_spec.fmt         = EUQ_FMT_Q25H;
+      llm_spec.codebook_id = EUQ_CB_DUAL25;
+    }
+  }
+
+  // Choose alpha (0.0 for RTN / 4-6 / plain LM4; auto or override for EUQ-NVFP4+ / iMix)
+  float alpha = 0.0f;
+  if (use_cal) {
+    if (opts.alpha_override >= 0.0f) {
+      alpha = opts.alpha_override;
+    } else if (is_nv) {
+      EuqNvfp4Opts nvo;
+      euq_nvfp4_opts_default(EUQ_NVFP4_EUQ_PLUS, &nvo);
+      nvo.hadamard_blk = hblk;
+      nvo.rht_seed     = seed;
+      nvo.w4a4_mode    = opts.w4a4_mode ? 1 : 0;
+      nvo.s_min        = s_min;
+      nvo.s_max        = s_max;
+      nvo.cd_iters     = cd_it;
+      const float* wsrc = W_samp ? W_samp : W_f32;
+      uint64_t     nsrc = W_samp ? n_samp : N;
+      alpha = nvfp4_search_alpha(wsrc, nsrc, K_pad, rms_pad, &nvo, W_mat);
+    } else {
+      EuqImixOpts imo;
+      euq_imix_opts_default(&imo);
+      imo.s_min     = s_min;
+      imo.s_max     = s_max;
+      imo.cd_iters  = cd_it;
+      imo.w4a4_mode = opts.w4a4_mode ? 1 : 0;
+      const float* wsrc = W_samp ? W_samp : W_f32;
+      uint64_t     nsrc = W_samp ? n_samp : N;
+      alpha = imix_llm_search_alpha(wsrc, nsrc, K_pad, rms_pad, &llm_spec, &imo, W_mat);
+    }
+  }
+  free(W_samp);
+
+  float* s_pad = (float*)malloc((size_t)K_pad * sizeof(float));
+  float* u_pad = use_cal ? (float*)malloc((size_t)K_pad * sizeof(float)) : NULL;
+  if (!s_pad || (use_cal && !u_pad)) {
+    free(rms_pad); free(W_mat); free(s_pad); free(u_pad);
+    return -1;
+  }
+
+  if (use_cal && alpha > 0.0f) {
+    if (euq_imix_channel_scales(act_rms, K, alpha, s_min, s_max, s_pad) != 0) {
+      free(rms_pad); free(W_mat); free(s_pad); free(u_pad);
+      return -1;
+    }
+    for (uint64_t k = K; k < K_pad; k++) s_pad[k] = 1.0f;
+  } else {
+    for (uint64_t k = 0ull; k < K_pad; k++) s_pad[k] = 1.0f;
+  }
+
+  if (out_chan_scale) {
+    uint64_t sc_len = opts.return_rotated ? K_pad : K;
+    memcpy(out_chan_scale, s_pad, (size_t)sc_len * sizeof(float));
+  }
+
+  const float* u_ptr = NULL;
+  if (use_cal && u_pad) {
+    double u_mean = 0.0;
+    for (uint64_t k = 0ull; k < K; k++) {
+      double uj = ((double)act_rms[k] * (double)act_rms[k]) / ((double)s_pad[k] * (double)s_pad[k]);
+      u_pad[k] = (float)uj;
+      u_mean += uj;
+    }
+    u_mean /= (double)K;
+    float u_floor = (float)(u_mean * 1e-6);
+    float u_add   = (float)(u_mean * (double)ridge);
+    for (uint64_t k = 0ull; k < K; k++) {
+      float v = u_pad[k] + u_add;
+      if (v < u_floor) v = u_floor;
+      u_pad[k] = v;
+    }
+    for (uint64_t k = K; k < K_pad; k++) u_pad[k] = u_floor;
+    u_ptr = u_pad;
+  }
+
+  // Pass 1 (NVFP4 only): global scale across all N rows in parallel
+  float gs = 0.0f;
+  if (is_nv) {
+    float amax_all = 0.0f;
+    int   oom1 = 0;
+#ifdef _OPENMP
+    int nt = (opts.n_threads > 0) ? opts.n_threads : omp_get_max_threads();
+    #pragma omp parallel num_threads(nt) reduction(max:amax_all) reduction(|:oom1)
+#endif
+    {
+      float* rb = (float*)malloc((size_t)K_pad * sizeof(float));
+      if (!rb) {
+        oom1 = 1;
+      } else {
+        float loc_max = 0.0f;
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int64_t ri = 0; ri < (int64_t)N; ri++) {
+          const float* wr = W_f32 + (size_t)ri * (size_t)K;
+          for (uint64_t k = 0ull; k < K; k++) rb[k] = wr[k] * s_pad[k];
+          for (uint64_t k = K; k < K_pad; k++) rb[k] = 0.0f;
+          if (hblk > 0u) (void)euq_imix_fwht_forward(rb, K_pad, hblk, seed);
+          for (uint64_t k = 0ull; k < K_pad; k++) {
+            float a = fabsf(rb[k]);
+            if (a > loc_max) loc_max = a;
+          }
+        }
+        if (loc_max > amax_all) amax_all = loc_max;
+        free(rb);
+      }
+    }
+    if (oom1) {
+      free(rms_pad); free(W_mat); free(s_pad); free(u_pad);
+      return -1;
+    }
+    if (amax_all > 1e-30f) {
+      float denom = (opts.codec == EUQ_BATCH_NVFP4_RTN) ? (6.0f * 448.0f) :
+                    (opts.codec == EUQ_BATCH_NVFP4_46)  ? (4.0f * 448.0f) :
+                                                          (3.5f * 448.0f);
+      gs = amax_all / denom;
+    }
+  }
+
+  // Pass 2: OpenMP parallel row quantization + dequantization + exact stats
+  double w_sig = 0.0, w_err = 0.0, u_sig = 0.0, u_err = 0.0;
+  int    oom2  = 0;
+  uint32_t nv_mode = (opts.codec == EUQ_BATCH_NVFP4_RTN) ? (uint32_t)EUQ_NVFP4_STOCK_RTN :
+                     (opts.codec == EUQ_BATCH_NVFP4_46)  ? (uint32_t)EUQ_NVFP4_FOUR_OVER_SIX :
+                                                           (uint32_t)EUQ_NVFP4_EUQ_PLUS;
+#ifndef _OPENMP
+  (void)opts.n_threads;
+#endif
+#ifdef _OPENMP
+  int nt2 = (opts.n_threads > 0) ? opts.n_threads : omp_get_max_threads();
+  #pragma omp parallel num_threads(nt2) reduction(+:w_sig,w_err,u_sig,u_err) reduction(|:oom2)
+#endif
+  {
+    float*    rb   = (float*)malloc((size_t)K_pad * sizeof(float));
+    float*    dq   = (float*)malloc((size_t)K_pad * sizeof(float));
+    uint8_t*  cb   = (uint8_t*)malloc((size_t)K_pad);
+    uint8_t*  zb   = (uint8_t*)malloc((size_t)(K_pad / 2ull + 1ull));
+    uint16_t* sc16 = (uint16_t*)malloc((size_t)(K_pad / 16ull + 1ull) * sizeof(uint16_t));
+    uint8_t*  sc8  = (uint8_t*)malloc((size_t)(K_pad / 16ull + 1ull));
+    if (!rb || !dq || !cb || !zb || !sc16 || !sc8) {
+      oom2 = 1;
+    } else {
+      double l_ws = 0.0, l_we = 0.0, l_us = 0.0, l_ue = 0.0;
+#ifdef _OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (int64_t ri = 0; ri < (int64_t)N; ri++) {
+        const float* wr = W_f32 + (size_t)ri * (size_t)K;
+        for (uint64_t k = 0ull; k < K; k++) rb[k] = wr[k] * s_pad[k];
+        for (uint64_t k = K; k < K_pad; k++) rb[k] = 0.0f;
+        if (hblk > 0u) (void)euq_imix_fwht_forward(rb, K_pad, hblk, seed);
+
+        if (is_nv) {
+          nvfp4_quant_row(rb, u_ptr, W_mat, K_pad, nv_mode, hblk, gs, cd_it, cb, sc8, dq);
+        } else {
+          imix_quant_llm_row(rb, u_ptr, W_mat, K_pad, &llm_spec, cd_it, cb, zb, sc16, dq);
+        }
+
+        if (opts.return_rotated) {
+          memcpy(W_dq_out + (size_t)ri * (size_t)K_pad, dq, (size_t)K_pad * sizeof(float));
+        }
+        if (!opts.return_rotated || out_res) {
+          if (hblk > 0u) (void)euq_imix_fwht_inverse(dq, K_pad, hblk, seed);
+          float* dst_r = opts.return_rotated ? NULL : (W_dq_out + (size_t)ri * (size_t)K);
+          for (uint64_t k = 0ull; k < K; k++) {
+            float wh = dq[k] / s_pad[k];
+            if (dst_r) dst_r[k] = wh;
+            if (out_res) {
+              double wt = (double)wr[k];
+              double e  = wt - (double)wh;
+              double dj = act_rms ? ((double)act_rms[k] * (double)act_rms[k]) : 1.0;
+              l_ws += dj * wt * wt;
+              l_we += dj * e * e;
+              l_us += wt * wt;
+              l_ue += e * e;
+            }
+          }
+        }
+      }
+      w_sig += l_ws; w_err += l_we; u_sig += l_us; u_err += l_ue;
+    }
+    free(rb); free(dq); free(cb); free(zb); free(sc16); free(sc8);
+  }
+
+  free(rms_pad); free(W_mat); free(s_pad); free(u_pad);
+  if (oom2) return -1;
+
+  if (out_res) {
+    out_res->padded_k           = K_pad;
+    out_res->hadamard_blk       = hblk;
+    out_res->rht_seed           = seed;
+    out_res->global_scale       = gs;
+    out_res->chosen_alpha       = alpha;
+    if (is_nv) {
+      out_res->effective_bpw = (4.5 * (double)(N * K_pad) + 32.0) / (double)(N * K);
+    } else {
+      double base_bpw = (opts.codec == EUQ_BATCH_EUQ_IMIX_Q3H)  ? 3.25 :
+                        (opts.codec == EUQ_BATCH_EUQ_IMIX_Q25H) ? 2.75 : 4.25;
+      out_res->effective_bpw = base_bpw * ((double)K_pad / (double)K);
+    }
+    out_res->weighted_sqnr_db   = (w_err > 1e-30) ? (10.0 * log10((w_sig + 1e-30) / w_err)) : 99.0;
+    out_res->unweighted_sqnr_db = (u_err > 1e-30) ? (10.0 * log10((u_sig + 1e-30) / u_err)) : 99.0;
+  }
+  return 0;
 }
