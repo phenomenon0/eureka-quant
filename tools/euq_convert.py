@@ -821,7 +821,7 @@ def collect_imatrix_from_text(
     rms_map: dict[str, np.ndarray] = {}
     camax_map: dict[str, np.ndarray] = {}
     for name, _ in linears:
-        if name in lin_ss and lin_cnt.get(name, 0) >= 1:
+        if name in lin_ss and lin_cnt.get(name, 0) >= euq_graph.MIN_CALIB_OBS:
             rms_map[name] = torch.sqrt((lin_ss[name] / float(lin_cnt[name])).clamp(min=0.0)).to(torch.float32).numpy()
             if name in lin_camax:
                 camax_map[name] = lin_camax[name].astype(np.float32)
@@ -834,7 +834,7 @@ def collect_imatrix_from_text(
         dn_am_sh = np.max(exp_dn_amax[name], axis=0).astype(np.float32)
         for e in range(n_exp):
             c = int(exp_cnt[name][e].item())
-            if c >= 32:
+            if c >= euq_graph.MIN_FUSED_EXPERT_CALIB_OBS:
                 rms_map[f"{name}.gate_up_proj.{e}"] = torch.sqrt((exp_gu_ss[name][e] / float(c)).clamp(min=0.0)).to(torch.float32).numpy()
                 rms_map[f"{name}.down_proj.{e}"] = torch.sqrt((exp_dn_ss[name][e] / float(c)).clamp(min=0.0)).to(torch.float32).numpy()
                 camax_map[f"{name}.gate_up_proj.{e}"] = exp_gu_amax[name][e].astype(np.float32)
@@ -952,6 +952,65 @@ def save_sharded_safetensors(tensors: dict[str, torch.Tensor], out_dir: str, max
     return shard_files, total_bytes
 
 
+def validate_serialized_nvfp4_config(
+    disk_cfg: dict,
+    expected_qcfg: dict,
+    *,
+    expected_w4a4: bool,
+    verified_tensors: int,
+    input_global_scale_count: int,
+    allow_unvalidated_schema: bool = False,
+) -> bool:
+    """Fail-closed validation binding the serialized disk `config.json` to the
+    intended quantization recipe, quantized-tensor activation-scale coverage,
+    and `compressed_tensors` Pydantic schema."""
+    if "quantization_config" not in disk_cfg or not isinstance(disk_cfg["quantization_config"], dict):
+        raise RuntimeError("Serialized config.json is missing quantization_config")
+    disk_qcfg = disk_cfg["quantization_config"]
+    if "euq_metadata" in disk_qcfg:
+        raise RuntimeError("Non-standard euq_metadata leaked into serialized config.json quantization_config")
+    if disk_qcfg != expected_qcfg:
+        raise RuntimeError(
+            "Serialized config.json quantization_config does not match intended export recipe"
+        )
+    cfg_groups = disk_qcfg.get("config_groups")
+    if not isinstance(cfg_groups, dict) or len(cfg_groups) == 0:
+        raise RuntimeError("Serialized config.json quantization_config.config_groups must be non-empty")
+
+    declared_w4a4 = any(
+        isinstance(g, dict) and g.get("input_activations") is not None
+        for g in cfg_groups.values()
+    )
+    if declared_w4a4 != bool(expected_w4a4):
+        raise RuntimeError(
+            f"Serialized quantization_config activation mode (w4a4={declared_w4a4}) "
+            f"disagrees with exported checkpoint mode (w4a4={bool(expected_w4a4)})"
+        )
+    if declared_w4a4:
+        if input_global_scale_count != verified_tensors:
+            raise RuntimeError(
+                f"W4A4 activation-scale coverage mismatch: found {input_global_scale_count} "
+                f"input_global_scale tensors on disk for {verified_tensors} quantized matrices"
+            )
+    else:
+        if input_global_scale_count != 0:
+            raise RuntimeError(
+                f"W4A16 checkpoint unexpectedly contains {input_global_scale_count} input_global_scale tensors"
+            )
+
+    try:
+        from compressed_tensors.quantization import QuantizationConfig as CtQuantConfig
+        CtQuantConfig.model_validate(disk_qcfg)
+        return True
+    except ImportError:
+        if not allow_unvalidated_schema:
+            raise RuntimeError(
+                "compressed_tensors package is required to validate serialized config.json during --verify. "
+                "Install compressed-tensors or pass --allow-unvalidated-schema (records status=INCOMPLETE)."
+            )
+        return False
+
+
 def render_model_card(manifest: dict, base_model_id: str, repo_id: str | None) -> str:
     tier = manifest["tier"]
     fmt = manifest["format"]
@@ -964,13 +1023,18 @@ def render_model_card(manifest: dict, base_model_id: str, repo_id: str | None) -
 
     if fmt == "nvfp4-stock":
         mode_note = "W4A4 (Blackwell FP4 activations)" if manifest.get("w4a4") else "W4A16 (FP4 weights, BF16/FP16 activations via Marlin FP4)"
-        serve_block = f"""### Serve with vLLM (Drop-in `compressed-tensors` NVFP4 — {mode_note})
+        serve_block = f"""### Serve with vLLM (`compressed-tensors` NVFP4 — {mode_note})
+> **Runtime compatibility note:** Live end-to-end serving has been verified on
+> `OlmoeForCausalLM` (`W4A16` Marlin FP4 MoE) under `vLLM 0.15.0`. Verify that your
+> target model architecture and activation mode (`W4A16` vs native Blackwell `W4A4`)
+> are registered in your `vLLM` / `SGLang` release before deployment.
+
 ```bash
 vllm serve {display_repo} \\
   --quantization compressed-tensors
 ```
 
-### Serve with SGLang
+### Serve with SGLang (subject to architecture & `compressed-tensors` support)
 ```bash
 python3 -m sglang.launch_server \\
   --model-path {display_repo} \\
@@ -1001,7 +1065,12 @@ euq-cli inspect model.eukc --json
 
     tag_yaml = "\n".join(f"  - {t}" for t in tags)
     max_err_val = manifest["verification"].get("max_abs_err")
-    err_str = f"`{max_err_val:.2e}`" if isinstance(max_err_val, (int, float)) else "`n/a (structural CRC32C)`"
+    if isinstance(max_err_val, (int, float)):
+        err_str = f"`{max_err_val:.2e}`"
+    elif manifest["verification"].get("status") == "SKIPPED":
+        err_str = "`n/a (verification skipped)`"
+    else:
+        err_str = "`n/a (structural CRC32C)`"
     return f"""---
 base_model: {base_model_id}
 library_name: transformers
@@ -1078,8 +1147,10 @@ def main():
         raise SystemExit("--format nvfp4-plus requires --rotation hadamard16 (use --format nvfp4-stock for unrotated drop-in NVFP4)")
     if fmt == "nvfp4-stock" and args.rotation != "none":
         raise SystemExit("--format nvfp4-stock requires --rotation none (use --format nvfp4-plus --rotation hadamard16 for research rotated export)")
-    if args.tier == "12gb" and fmt in ("nvfp4-stock", "nvfp4-plus"):
-        raise SystemExit("--tier 12gb requires --format eukc-12gb (hybrid EUQ-4 attn + EUQ-3 MoE)")
+    if args.tier == "12gb" and fmt != "eukc-12gb":
+        raise SystemExit(
+            f"--tier 12gb requires --format eukc-12gb (hybrid EUQ-4 attn + EUQ-3 MoE); got --format {fmt}"
+        )
     if args.w4a4 and fmt != "nvfp4-stock":
         raise SystemExit(
             "--w4a4 is currently supported only for --format nvfp4-stock (unrotated); "
@@ -1191,7 +1262,8 @@ def main():
         "verified_tensors": 0,
         "expected_tensors": 0,
         "missing_keys": [],
-        "max_abs_err": 0.0,
+        "extra_keys": [],
+        "max_abs_err": None,
     }
 
     if fmt in ("nvfp4-stock", "nvfp4-plus"):
@@ -1587,6 +1659,7 @@ def main():
         if args.verify:
             seen_keys: set[str] = set()
             seen_gscales: dict[str, float] = {}
+            input_global_scale_count = 0
             v_count = 0
 
             for _sf, sd in iter_safetensors_shards(out_dir):
@@ -1599,6 +1672,16 @@ def main():
                         raise RuntimeError(f"Disk-reload metadata/SHA-256 mismatch on serialized tensor '{k}' (shape={tuple(t.shape)}, dtype={t.dtype})")
                     if k.endswith(".weight_global_scale"):
                         seen_gscales[k[: -len(".weight_global_scale")]] = float(t.reshape(-1)[0].item())
+                    elif k.endswith(".input_global_scale"):
+                        vals = t.to(torch.float32).reshape(-1)
+                        if vals.numel() != 1 or not bool(torch.isfinite(vals).all()) or float(vals[0].item()) <= 0.0:
+                            raise RuntimeError(f"Invalid serialized input_global_scale tensor '{k}': {vals.tolist()}")
+                        input_global_scale_count += 1
+                    elif k.endswith("_input_global_scale"):
+                        vals = t.to(torch.float32).reshape(-1)
+                        if vals.numel() == 0 or not bool(torch.isfinite(vals).all()) or float(vals.min().item()) <= 0.0:
+                            raise RuntimeError(f"Invalid serialized fused input_global_scale tensor '{k}'")
+                        input_global_scale_count += int(vals.numel())
 
                 # Independently dequantize EVERY quantized linear in this shard from disk & check SHA-256!
                 for k in list(sd.keys()):
@@ -1647,30 +1730,22 @@ def main():
                 if len(set(gs_vals)) != 1:
                     raise RuntimeError(f"Fusion-group weight_global_scale mismatch across {members}: {gs_vals}")
 
-            # Validate the SERIALIZED config.json reloaded from disk (not in-memory dict!)
+            # Validate the SERIALIZED config.json reloaded from disk against the
+            # intended export recipe, activation-scale coverage, AND schema!
             with open(os.path.join(out_dir, "config.json"), "r", encoding="utf-8") as cf:
                 disk_cfg = json.load(cf)
-            if "quantization_config" not in disk_cfg:
-                raise RuntimeError("Serialized config.json is missing quantization_config")
-            disk_qcfg = disk_cfg["quantization_config"]
-            if "euq_metadata" in disk_qcfg:
-                raise RuntimeError("Non-standard euq_metadata leaked into serialized config.json quantization_config")
-
-            ct_schema_ok = False
-            try:
-                from compressed_tensors.quantization import QuantizationConfig as CtQuantConfig
-                CtQuantConfig.model_validate(disk_qcfg)
-                ct_schema_ok = True
-            except ImportError:
-                if not args.allow_unvalidated_schema:
-                    raise RuntimeError(
-                        "compressed_tensors package is required to validate serialized config.json during --verify. "
-                        "Install compressed-tensors or pass --allow-unvalidated-schema (records status=INCOMPLETE)."
-                    )
-                ct_schema_ok = False
 
             if n_mats == 0 or v_count != n_mats:
                 raise RuntimeError(f"Verification coverage incomplete: verified={v_count}, expected={n_mats}")
+
+            ct_schema_ok = validate_serialized_nvfp4_config(
+                disk_cfg,
+                qcfg,
+                expected_w4a4=bool(args.w4a4),
+                verified_tensors=v_count,
+                input_global_scale_count=input_global_scale_count,
+                allow_unvalidated_schema=bool(args.allow_unvalidated_schema),
+            )
 
             verify_status = "PASS" if ct_schema_ok else "INCOMPLETE_NO_SCHEMA_VALIDATOR"
             verification_info = {
@@ -1682,6 +1757,7 @@ def main():
                 "expected_tensors": n_mats,
                 "verified_exempt_keys": len(exempt_keys),
                 "verified_fusion_groups": len(shared_gs_groups),
+                "verified_input_global_scales": input_global_scale_count,
                 "missing_keys": [],
                 "extra_keys": [],
                 "max_abs_err": round(inline_verify_max_err, 7),
@@ -1822,7 +1898,7 @@ def main():
                             lm4_count += 1
                     del w3, exp_results
 
-            if moe_is_q3h and is_moe_model and q3h_count == 0:
+            if (args.tier == "12gb" or moe_is_q3h) and is_moe_model and q3h_count == 0:
                 raise RuntimeError(
                     "EUQ-12G hybrid MoE export assigned 0 matrices to EUQ-iMix-Q3H on an MoE model! "
                     "Check expert module discovery before shipping."

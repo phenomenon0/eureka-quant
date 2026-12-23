@@ -1085,7 +1085,7 @@ def collect_imatrix(
     cvs = []
     max_ratios = []
     for name, _ in linears:
-        if name in lin_ss and lin_cnt.get(name, 0) >= 16:
+        if name in lin_ss and lin_cnt.get(name, 0) >= euq_graph.MIN_CALIB_OBS:
             rms = torch.sqrt((lin_ss[name] / float(lin_cnt[name])).clamp(min=0.0)).to(torch.float32).cpu().numpy()
             rms_map[name] = rms
             if collect_amax and name in lin_amax:
@@ -1106,14 +1106,14 @@ def collect_imatrix(
         dn_amax_shared = float(np.max(exp_dn_amax[name])) if (collect_amax and name in exp_dn_amax) else 0.0
         for e in range(n_exp):
             cg = int(exp_gu_cnt[name][e].item())
-            if cg >= 32:
+            if cg >= euq_graph.MIN_FUSED_EXPERT_CALIB_OBS:
                 rg = torch.sqrt((exp_gu_ss[name][e] / float(cg)).clamp(min=0.0)).to(torch.float32).cpu().numpy()
                 ag = float(exp_gu_amax[name][e]) if collect_amax else 0.0
             else:
                 rg = gu_shared
                 ag = gu_amax_shared
             cd = int(exp_dn_cnt[name][e].item())
-            if cd >= 32:
+            if cd >= euq_graph.MIN_FUSED_EXPERT_CALIB_OBS:
                 rd = torch.sqrt((exp_dn_ss[name][e] / float(cd)).clamp(min=0.0)).to(torch.float32).cpu().numpy()
                 ad = float(exp_dn_amax[name][e]) if collect_amax else 0.0
             else:
@@ -1722,6 +1722,20 @@ class ModelQuantController:
             if w_eval_err_tot > 1e-30 else 99.0
         )
 
+        lm4_count = codec_hist.get(EUQ_BATCH_EUQ_IMIX_LM4, 0) + codec_hist.get(EUQ_BATCH_EUQ_LM4, 0)
+        q3h_count = codec_hist.get(EUQ_BATCH_EUQ_IMIX_Q3H, 0)
+        cfg_obj = getattr(self.model, "config", None)
+        is_moe_model = (
+            bool(self.fused_experts)
+            or any(euq_graph.is_moe_expert_linear_name(n) for n, _ in self.linears)
+            or int(getattr(cfg_obj, "num_experts", 0) or getattr(cfg_obj, "num_local_experts", 0) or 0) > 1
+        )
+        if method == "euq_12g_mix" and is_moe_model and q3h_count == 0:
+            raise RuntimeError(
+                "Benchmark euq_12g_mix assigned 0 matrices to EUQ-iMix-Q3H on a detected MoE model! "
+                "Refusing silent all-LM4 benchmark pass."
+            )
+
         return {
             "quant_elapsed_s": round(time.time() - t0, 2),
             "n_quant_matrices": n_mats,
@@ -1735,8 +1749,8 @@ class ModelQuantController:
             "n_folded_rmsnorm_groups": n_folded_groups,
             "n_shared_global_scale_groups": n_shared_gs_groups,
             "codec_histogram": {
-                "lm4_count": codec_hist.get(EUQ_BATCH_EUQ_IMIX_LM4, 0) + codec_hist.get(EUQ_BATCH_EUQ_LM4, 0),
-                "q3h_count": codec_hist.get(EUQ_BATCH_EUQ_IMIX_Q3H, 0),
+                "lm4_count": lm4_count,
+                "q3h_count": q3h_count,
             },
             "w4a4_act_scale_mode": w4a4_scale_mode,
         }
@@ -2262,6 +2276,82 @@ def resolve_model_dir_for_loading(model_arg: str) -> tuple[str, str | None]:
     return tmp_dir, tmp_dir
 
 
+APPEND_PROVENANCE_KEYS = (
+    "schema_version",
+    "checkpoint_fingerprint",
+    "bench_script_sha256",
+    "euq_graph_sha256",
+    "libeuq_imix_sha256",
+    "train_txt_sha256",
+    "validation_txt_sha256",
+    "test_txt_sha256",
+    "torch_version",
+    "transformers_version",
+    "calib_seqs",
+    "calib_seq_len",
+    "eval_sqnr_seqs",
+    "max_new_tokens",
+    "ppl_seq_len",
+    "ppl_stride",
+    "ppl_max_chunks",
+    "ppl_prefix",
+    "w4a4_act_scale_mode",
+    "exec_generated_python",
+    "imatrix_sha256",
+)
+
+IMATRIX_PROVENANCE_KEYS = (
+    "checkpoint_fingerprint",
+    "train_txt_sha256",
+    "validation_txt_sha256",
+    "calib_seqs",
+    "calib_seq_len",
+    "eval_sqnr_seqs",
+    "ppl_prefix",
+)
+
+
+def verify_imatrix_provenance(meta_bundle: dict, expected_imat_prov: dict) -> None:
+    """Fail-closed check binding cached calibration/eval `.npz` artifacts to the
+    exact checkpoint weights, corpora, sequence counts, and framing prefix."""
+    saved_prov = meta_bundle.get("provenance")
+    if not isinstance(saved_prov, dict):
+        raise SystemExit(
+            "Cached imatrix is missing required provenance binding (checkpoint_fingerprint, splits, calib recipe). Re-collect!"
+        )
+    for k in IMATRIX_PROVENANCE_KEYS:
+        if saved_prov.get(k) != expected_imat_prov.get(k):
+            raise SystemExit(
+                f"Cached imatrix provenance mismatch on '{k}': saved={saved_prov.get(k)!r} vs current={expected_imat_prov.get(k)!r}"
+            )
+
+
+def verify_append_provenance(existing_payload: dict, label: str, archs: str, provenance: dict) -> None:
+    """Fail-closed check binding `--append-to` to identical checkpoint weights,
+    calibration settings/artifacts, evaluation parameters, grading mode, and software."""
+    if existing_payload.get("model_label") != label or existing_payload.get("architecture") != archs:
+        raise SystemExit(
+            f"--append-to model mismatch: existing=({existing_payload.get('model_label')!r}, {existing_payload.get('architecture')!r}) "
+            f"vs current=({label!r}, {archs!r})"
+        )
+    ex_order = existing_payload.get("methods_order")
+    if not isinstance(ex_order, list) or not ex_order or ex_order[0] != "bf16":
+        raise SystemExit(
+            f"--append-to prior receipt must have 'bf16' at methods_order[0]; got {ex_order!r}"
+        )
+    ex_results = existing_payload.get("results")
+    if not isinstance(ex_results, dict) or "bf16" not in ex_results:
+        raise SystemExit("--append-to prior receipt is missing required 'bf16' baseline entry")
+    ex_prov = existing_payload.get("provenance")
+    if not isinstance(ex_prov, dict):
+        raise SystemExit("--append-to prior receipt is missing provenance block")
+    for chk_k in APPEND_PROVENANCE_KEYS:
+        if chk_k not in ex_prov or ex_prov.get(chk_k) != provenance.get(chk_k):
+            raise SystemExit(
+                f"--append-to provenance mismatch on '{chk_k}': existing={ex_prov.get(chk_k)!r} vs current={provenance.get(chk_k)!r}"
+            )
+
+
 def main():
     ap = argparse.ArgumentParser(description="Multi-model raw-BF16 head-to-head benchmark for eureka-quant")
     ap.add_argument("--model", required=True, help="Local path or HuggingFace model ID (raw BF16)")
@@ -2330,6 +2420,9 @@ def main():
         "test_txt_sha256": euq_graph.sha256_file(test_txt),
         "torch_version": torch.__version__,
         "transformers_version": transformers.__version__,
+        "calib_seqs": int(args.calib_seqs),
+        "calib_seq_len": int(args.calib_seq_len),
+        "eval_sqnr_seqs": int(args.eval_sqnr_seqs),
         "max_new_tokens": int(args.max_new_tokens),
         "ppl_seq_len": int(args.ppl_seq_len),
         "ppl_stride": int(args.ppl_stride),
@@ -2359,7 +2452,13 @@ def main():
     if use_dmap is None:
         model.to(device)
     model.eval()
-    print(f"[bench] Loaded {model_cls.__name__} in {time.time() - t_load0:.1f}s", flush=True)
+    checkpoint_fingerprint = euq_graph.compute_checkpoint_fingerprint(cfg, model)
+    provenance["checkpoint_fingerprint"] = checkpoint_fingerprint
+    print(
+        f"[bench] Loaded {model_cls.__name__} in {time.time() - t_load0:.1f}s "
+        f"(checkpoint_fp={checkpoint_fingerprint[:16]})",
+        flush=True,
+    )
 
     linears, fused_experts = discover_quant_targets(model)
     total_model_params = sum(p.numel() for p in model.parameters())
@@ -2407,6 +2506,7 @@ def main():
         # Collect or load BOTH disjoint splits:
         #   - rms_fit + amax_fit: STRICTLY from wikitext-2-raw-v1/train.txt (calibration only)
         #   - rms_eval: STRICTLY from wikitext-2-raw-v1/validation.txt (fair common SQNR eval only!)
+        expected_imat_prov = {k: provenance[k] for k in IMATRIX_PROVENANCE_KEYS}
         if args.load_imatrix and os.path.isfile(args.load_imatrix):
             npz = np.load(args.load_imatrix, allow_pickle=False)
             rms_fit = {k[len("fit_rms::"):]: npz[k].astype(np.float32) for k in npz.files if k.startswith("fit_rms::")}
@@ -2417,10 +2517,11 @@ def main():
                     f"Cached imatrix {args.load_imatrix} is missing v2.1 disjoint fields (fit_rms/fit_amax/eval_rms). Re-collect!"
                 )
             meta_bundle = json.loads(str(npz["__meta_json__"].item())) if "__meta_json__" in npz.files else {}
+            verify_imatrix_provenance(meta_bundle, expected_imat_prov)
             calib_meta = meta_bundle.get("fit", {"source": os.path.basename(args.load_imatrix)})
             eval_sqnr_meta = meta_bundle.get("eval", {"source": "wikitext-2-raw-v1/validation.txt"})
             print(
-                f"[bench] Loaded cached v2.1 stats: fit={len(rms_fit)} amax={len(amax_fit)} eval={len(rms_eval)}",
+                f"[bench] Loaded cached v2.1 stats (provenance verified): fit={len(rms_fit)} amax={len(amax_fit)} eval={len(rms_eval)}",
                 flush=True,
             )
         else:
@@ -2441,9 +2542,15 @@ def main():
                 payload_npz = {f"fit_rms::{k}": v for k, v in rms_fit.items()}
                 payload_npz.update({f"fit_amax::{k}": np.array(v, dtype=np.float32) for k, v in amax_fit.items()})
                 payload_npz.update({f"eval_rms::{k}": v for k, v in rms_eval.items()})
-                payload_npz["__meta_json__"] = np.array(json.dumps({"fit": calib_meta, "eval": eval_sqnr_meta}))
+                payload_npz["__meta_json__"] = np.array(json.dumps({
+                    "fit": calib_meta,
+                    "eval": eval_sqnr_meta,
+                    "provenance": expected_imat_prov,
+                }))
                 np.savez(args.save_imatrix, **payload_npz)
                 print(f"[bench] Saved v2.1 disjoint stats -> {args.save_imatrix}", flush=True)
+
+        provenance["imatrix_sha256"] = euq_graph.compute_imatrix_fingerprint(rms_fit, amax_fit, rms_eval)
 
         w4a4_ctx = GpuW4A4Context(euq, device)
         controller = ModelQuantController(
@@ -2459,21 +2566,7 @@ def main():
         if args.append_to and os.path.isfile(args.append_to):
             with open(args.append_to, "r", encoding="utf-8") as f:
                 existing_payload = json.load(f)
-            if existing_payload.get("model_label") != args.label or existing_payload.get("architecture") != archs:
-                raise SystemExit(
-                    f"--append-to model mismatch: existing=({existing_payload.get('model_label')!r}, {existing_payload.get('architecture')!r}) "
-                    f"vs current=({args.label!r}, {archs!r})"
-                )
-            ex_prov = existing_payload.get("provenance", {})
-            for chk_k in (
-                "schema_version", "ppl_prefix", "ppl_seq_len", "ppl_stride", "ppl_max_chunks",
-                "max_new_tokens", "bench_script_sha256", "euq_graph_sha256", "libeuq_imix_sha256",
-                "train_txt_sha256", "validation_txt_sha256", "test_txt_sha256",
-            ):
-                if ex_prov.get(chk_k) != provenance.get(chk_k):
-                    raise SystemExit(
-                        f"--append-to provenance mismatch on '{chk_k}': existing={ex_prov.get(chk_k)!r} vs current={provenance.get(chk_k)!r}"
-                    )
+            verify_append_provenance(existing_payload, args.label, archs, provenance)
             results_by_method = dict(existing_payload.get("results", {}))
             if "bf16" in results_by_method:
                 existing_bf16_entry = results_by_method["bf16"]

@@ -1,0 +1,946 @@
+#!/usr/bin/env python3
+"""Standalone CPU-only regression and negative-control test suite for EUQ v2.1
+(Astra audit controls P0.1–P0.12).
+
+Zero GPU hardware required. Uses synthetic in-memory HuggingFace checkpoints
+inside a temporary directory and auto-builds `libeuq_imix` + `euq-cli` into a
+scratch build folder when `--lib` / `--cli` are not provided.
+
+Usage:
+    python3 tests/test_euq_python_audit.py [--lib /path/to/libeuq_imix.so] [--cli /path/to/euq-cli]
+"""
+
+import argparse
+import ast
+import copy
+import ctypes
+import hashlib
+import importlib.util
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "tools"))
+
+import euq_graph
+import euq_convert
+import bench_bf16_models as bench
+
+
+def resolve_or_build_artifacts(lib_arg: str | None, cli_arg: str | None, tmp: Path) -> tuple[Path, Path]:
+    ext = ".dylib" if platform.system() == "Darwin" else ".so"
+    lib_path = Path(lib_arg) if lib_arg else None
+    cli_path = Path(cli_arg) if cli_arg else None
+
+    if lib_path and lib_path.is_file() and cli_path and cli_path.is_file():
+        return lib_path, cli_path
+
+    build_dir = tmp / "euq_c11_build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["make", "-C", str(REPO), f"OUT={build_dir}", "build", "lib-imix"],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return (
+        lib_path if (lib_path and lib_path.is_file()) else (build_dir / f"libeuq_imix{ext}"),
+        cli_path if (cli_path and cli_path.is_file()) else (build_dir / "euq-cli"),
+    )
+
+
+def make_tiny_tokenizer(out_dir: Path):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {"<unk>": 0, "<s>": 1, "</s>": 2}
+    words = [
+        "the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog",
+        "alpha", "beta", "gamma", "delta", "matrix", "vector", "scale", "norm",
+        "prefix", "test", "hello", "world", "quantum", "register", "expert", "router",
+    ]
+    for i, w in enumerate(words, start=3):
+        vocab[w] = i
+    tok_obj = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tok_obj.pre_tokenizer = Whitespace()
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=tok_obj,
+        unk_token="<unk>",
+        bos_token="<s>",
+        eos_token="</s>",
+    )
+    tok.save_pretrained(str(out_dir))
+    return tok
+
+
+def make_tiny_mistral(out_dir: Path, seed: int = 1234):
+    from transformers import MistralConfig, MistralForCausalLM
+
+    torch.manual_seed(seed)
+    cfg = MistralConfig(
+        vocab_size=64,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=256,
+        rms_norm_eps=1e-5,
+        tie_word_embeddings=False,
+        eos_token_id=2,
+        bos_token_id=1,
+    )
+    model = MistralForCausalLM(cfg).to(torch.bfloat16)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "norm" in name:
+                p.fill_(1.0)
+            else:
+                p.normal_(0.0, 0.05)
+    model.save_pretrained(str(out_dir))
+    make_tiny_tokenizer(out_dir)
+    return cfg
+
+
+def make_tiny_olmoe(out_dir: Path, seed: int = 5678, sparse_router: bool = True):
+    from transformers import OlmoeConfig, OlmoeForCausalLM
+
+    torch.manual_seed(seed)
+    cfg = OlmoeConfig(
+        vocab_size=64,
+        hidden_size=64,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_experts=4,
+        num_experts_per_tok=1 if sparse_router else 2,
+        max_position_embeddings=256,
+        tie_word_embeddings=False,
+        eos_token_id=2,
+        bos_token_id=1,
+    )
+    model = OlmoeForCausalLM(cfg).to(torch.bfloat16)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "norm" in name:
+                p.fill_(1.0)
+            else:
+                p.normal_(0.0, 0.05)
+        if sparse_router:
+            # Skew router weights so some experts receive 1..15 tokens (tests MIN_CALIB_OBS=1 parity!)
+            for name, mod in model.named_modules():
+                if name.endswith(".mlp.gate") and isinstance(mod, nn.Linear):
+                    mod.weight.normal_(0.0, 0.2)
+                    mod.weight[0] *= 2.0
+                    mod.weight[3] *= 0.25
+    model.save_pretrained(str(out_dir))
+    make_tiny_tokenizer(out_dir)
+    return cfg
+
+
+def make_controller(tmp: Path, tag: str, model: nn.Module, euq_b: bench.EuqLib):
+    linears, fused = bench.discover_quant_targets(model)
+    store = bench.PristineWeightStore(str(tmp / f"store_{tag}"))
+    for name, mod in linears:
+        store.save_tensor(name, mod.weight)
+    for name, mod in fused:
+        store.save_tensor(f"{name}.gate_up_proj", mod.gate_up_proj)
+        store.save_tensor(f"{name}.down_proj", mod.down_proj)
+    store.finalize_writes()
+    ctx = bench.GpuW4A4Context(euq_b, torch.device("cpu"))
+    ctrl = bench.ModelQuantController(
+        model, linears, fused, store, euq_b, ctx, torch.device("cpu"), threads=4
+    )
+    return ctrl, linears, fused, store
+
+
+def make_no_ct_env(tmp: Path) -> dict[str, str]:
+    """Creates a subprocess environment where importing `compressed_tensors`
+    raises ImportError cleanly without disturbing `transformers` startup
+    `importlib.util.find_spec()` checks."""
+    shim_dir = tmp / "no_ct_shim"
+    pkg_dir = shim_dir / "compressed_tensors"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "__init__.py").write_text(
+        "raise ImportError('blocked by audit negative-control shim')\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    prev = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{shim_dir}{os.pathsep}{prev}" if prev else str(shim_dir)
+    return env
+
+
+def test_p02_cpu_aliasing_and_w4a4_guards(tmp: Path, mistral_dir: Path, calib_txt: Path, lib_path: Path):
+    print("[P0.2] CPU calibration zero-copy aliasing & --w4a4 guards...")
+
+    class DeterministicModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(4, 4, bias=False)
+            self.table = torch.tensor(
+                [[9.0, 2.0, 0.5, 4.0], [1.0, 3.0, 8.0, 0.25]], dtype=torch.float32
+            )
+
+        def forward(self, input_ids, use_cache=False):
+            return self.proj(self.table[input_ids.clamp(0, 1)])
+
+    class DummyTok:
+        def encode(self, text, add_special_tokens=False):
+            return [int(t) for t in text.strip().split()]
+
+    t1 = tmp / "alias_1seq.txt"
+    t1.write_text("0 0 0 0\n")
+    m = DeterministicModel()
+    rms1, camax1, _ = euq_convert.collect_imatrix_from_text(
+        m, DummyTok(), str(t1), [("proj", m.proj)], [], torch.device("cpu"), n_seqs=1, seq_len=4
+    )
+    np.testing.assert_allclose(camax1["proj"], [9.0, 2.0, 0.5, 4.0], atol=1e-6)
+    np.testing.assert_allclose(rms1["proj"], [9.0, 2.0, 0.5, 4.0], atol=1e-5)
+
+    t2 = tmp / "alias_2seq.txt"
+    t2.write_text("0 0 0 0 1 1 1 1\n")
+    _, camax2, _ = euq_convert.collect_imatrix_from_text(
+        m, DummyTok(), str(t2), [("proj", m.proj)], [], torch.device("cpu"), n_seqs=2, seq_len=4
+    )
+    np.testing.assert_allclose(camax2["proj"], [9.0, 3.0, 8.0, 4.0], atol=1e-6)
+
+    # Rotated nvfp4-plus --w4a4 MUST fail closed
+    p_rot = subprocess.run(
+        [
+            sys.executable, str(REPO / "tools/euq_convert.py"),
+            "--model", str(mistral_dir), "--out", str(tmp / "out_bad_rot"),
+            "--format", "nvfp4-plus", "--rotation", "hadamard16", "--w4a4",
+            "--calib-file", str(calib_txt), "--calib-seqs", "2", "--calib-seq-len", "8",
+            "--device", "cpu", "--lib", str(lib_path),
+        ],
+        capture_output=True, text=True,
+    )
+    assert p_rot.returncode != 0, "Expected --w4a4 --format nvfp4-plus --rotation hadamard16 to fail"
+
+    # Silent downgrade --format nvfp4-plus (without --rotation hadamard16) MUST fail closed
+    p_down = subprocess.run(
+        [
+            sys.executable, str(REPO / "tools/euq_convert.py"),
+            "--model", str(mistral_dir), "--out", str(tmp / "out_bad_down"),
+            "--format", "nvfp4-plus", "--no-calib",
+            "--device", "cpu", "--lib", str(lib_path),
+        ],
+        capture_output=True, text=True,
+    )
+    assert p_down.returncode != 0, "Expected --format nvfp4-plus without --rotation hadamard16 to fail"
+
+    # Zero camax under --w4a4 MUST fail closed
+    zero_npz = tmp / "zero_camax.npz"
+    np.savez(
+        zero_npz,
+        **{
+            "fit_rms::model.layers.0.self_attn.q_proj": np.ones(64, dtype=np.float32),
+            "fit_camax::model.layers.0.self_attn.q_proj": np.zeros(64, dtype=np.float32),
+            "__meta_json__": np.array(json.dumps({"source": "zero_test", "total_tokens": 16})),
+        },
+    )
+    p_zero = subprocess.run(
+        [
+            sys.executable, str(REPO / "tools/euq_convert.py"),
+            "--model", str(mistral_dir), "--out", str(tmp / "out_bad_zero"),
+            "--format", "nvfp4-stock", "--w4a4", "--load-imatrix", str(zero_npz),
+            "--device", "cpu", "--lib", str(lib_path),
+        ],
+        capture_output=True, text=True,
+    )
+    assert p_zero.returncode != 0 and "amax" in (p_zero.stderr + p_zero.stdout).lower()
+    print("  PASS [P0.2]")
+
+
+def test_p04_p05_p06_parity_and_hf_roundtrip(tmp: Path, olmoe_dir: Path, calib_txt: Path, lib_path: Path):
+    print("[P0.4/P0.5/P0.6] Padded 48x17 H16, 126/126 FP8 midpoints, anchor tick 111, & real HF Olmoe round-trip...")
+    euq_c = euq_convert.EuqConvertLib(str(lib_path))
+    euq_b = bench.EuqLib(str(lib_path))
+    has_ct = importlib.util.find_spec("compressed_tensors") is not None
+
+    # 1. Seed-20261222 padded 48x17 H16 exact parity (0/816 diffs!)
+    rng = np.random.default_rng(20261222)
+    w_pad = rng.standard_normal((48, 17)).astype(np.float32) * 0.25
+    rms_pad = np.exp(rng.standard_normal(17) * 0.7).astype(np.float32)
+    pk = euq_c.pack_nvfp4(
+        w_pad, rms_pad, hadamard_blk=16, w4a4_mode=0, cd_iters=2, alpha_override=-1.0,
+        u_ridge=0.05, global_scale_override=0.0, keep_dq_ref=True,
+    )
+    bdq, _, _ = euq_b.batch_quant_dequant(
+        w_pad, rms_pad, bench.EUQ_BATCH_EUQ_NVFP4_PLUS,
+        hadamard_blk=16, w4a4_mode=0, return_rotated=0, cd_iters=2, u_ridge=0.05, n_threads=4,
+    )
+    diffs_pad = int(np.sum(pk["dq_ref"] != bdq))
+    assert diffs_pad == 0, f"48x17 padded H16 mismatch: {diffs_pad}/816"
+
+    # 2. P0.6: 126/126 E4M3FN RN-even midpoints + seed-20261222 anchor-collision tick 111
+    st = bench.run_w4a4_self_test(euq_b, torch.device("cpu"))
+    assert st["e4m3fn_midpoint_parity"] == "126/126", st
+    assert st["exporter_vs_benchmark_diffs"] == 0, st
+
+    # Anchor-collision fixture: [532, ±240x8, ±180x7] with gs=1.0 selects tick 111
+    w_anchor = np.zeros((1, 16), dtype=np.float32)
+    w_anchor[0, 0] = 532.0
+    for i in range(1, 9):
+        w_anchor[0, i] = 240.0 if (i & 1) else -240.0
+    for i in range(9, 16):
+        w_anchor[0, i] = 180.0 if (i & 1) else -180.0
+    pk_a = euq_c.pack_nvfp4(
+        w_anchor, None, hadamard_blk=0, w4a4_mode=0, cd_iters=0,
+        alpha_override=0.0, u_ridge=0.05, global_scale_override=1.0, keep_dq_ref=False,
+    )
+    assert int(pk_a["scales_u8"][0, 0]) == 111, f"Expected anchor tick 111, got {int(pk_a['scales_u8'][0, 0])}"
+
+    # 3. P0.5: Direct Four-Over-Six A/1536 global scale verification
+    w_46 = np.zeros((1, 16), dtype=np.float32)
+    w_46[0, 0] = 532.0
+    nvo46 = bench.EuqNvfp4Opts()
+    euq_b.lib.euq_nvfp4_opts_default(bench.EUQ_NVFP4_FOUR_OVER_SIX, ctypes.byref(nvo46))
+    mat46 = bench.EuqNvfp4Matrix()
+    assert euq_b.lib.euq_nvfp4_quantize(
+        w_46.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 1, 16, None,
+        ctypes.byref(nvo46), ctypes.byref(mat46),
+    ) == 0
+    gs46 = float(mat46.global_scale)
+    euq_b.lib.euq_nvfp4_free(ctypes.byref(mat46))
+    assert abs(gs46 - (532.0 / 1536.0)) < 1e-6, f"Expected 532/1536={532/1536}, got {gs46}"
+
+    # 4. Real serialized HF OlmoeForCausalLM round-trip differential with INDEPENDENT calibration!
+    #    Verifies MIN_CALIB_OBS=1 unification across sparse unfused experts, RMSNorm fold,
+    #    shared fusion-group scales, and safetensors disk reload -> EXACT 0 diffs (stock)!
+    from safetensors import safe_open
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    out_nv_stock = tmp / "out_olmoe_stock"
+    cmd_stock = [
+        sys.executable, str(REPO / "tools/euq_convert.py"),
+        "--model", str(olmoe_dir), "--out", str(out_nv_stock),
+        "--format", "nvfp4-stock",
+        "--calib-file", str(calib_txt), "--calib-seqs", "4", "--calib-seq-len", "16",
+        "--calib-prefix", "prefix test ",
+        "--verify", "--device", "cpu", "--lib", str(lib_path),
+    ]
+    if not has_ct:
+        cmd_stock.append("--allow-unvalidated-schema")
+    p_st = subprocess.run(cmd_stock, capture_output=True, text=True)
+    assert p_st.returncode == 0, f"euq_convert stock failed:\n{p_st.stdout}\n{p_st.stderr}"
+
+    man_st = json.loads((out_nv_stock / "euq_manifest.json").read_text())
+    expected_status = "PASS" if has_ct else "INCOMPLETE_NO_SCHEMA_VALIDATOR"
+    assert man_st["verification"]["status"] == expected_status, man_st["verification"]
+    assert man_st["calibration"]["prefix_len"] > 0
+    assert man_st["calibration"]["corpus_tokens"] == 4 * 16
+    assert man_st["calibration"]["total_forward_positions"] == 4 * (16 + man_st["calibration"]["prefix_len"])
+
+    # Independently collect calibration in bench_bf16_models.py (NOT loading exporter's imatrix!)
+    m_bench = AutoModelForCausalLM.from_pretrained(str(olmoe_dir), dtype=torch.bfloat16)
+    tok = AutoTokenizer.from_pretrained(str(olmoe_dir))
+    prefix_ids = tok.encode("prefix test ", add_special_tokens=False)
+    ctrl, linears_b, fused_b, store_b = make_controller(tmp, "olmoe_p04_stock", m_bench, euq_b)
+    rms_bench, _, _ = bench.collect_imatrix(
+        m_bench, tok, str(calib_txt), linears_b, fused_b, torch.device("cpu"),
+        n_seqs=4, seq_len=16, prefix_ids=prefix_ids, source_label="calib.txt", collect_amax=False,
+    )
+    ctrl.apply_method("euq_nvfp4_stock", rms_bench, {}, rms_bench)
+
+    disk_tensors = {}
+    with safe_open(str(out_nv_stock / "model.safetensors"), framework="pt", device="cpu") as f:
+        for k in f.keys():
+            disk_tensors[k] = f.get_tensor(k)
+
+    # Check every exempt/folded norm parameter
+    for pname, param in m_bench.named_parameters():
+        if "norm" in pname:
+            diff = float((param.detach().cpu().float() - disk_tensors[pname].float()).abs().max().item())
+            assert diff == 0.0, f"Folded/exempt norm mismatch on {pname}: {diff}"
+
+    # Check every quantized linear (including sparse unfused MoE experts!) -> EXACT 0 diffs!
+    total_elems = 0
+    total_diffs = 0
+    for name, mod in linears_b:
+        w_bench_bf16 = mod.weight.detach().cpu().to(torch.float32).numpy()
+        rec_f32 = euq_convert.dequant_nvfp4_from_disk_tensors(
+            euq_c,
+            disk_tensors[f"{name}.weight_packed"],
+            disk_tensors[f"{name}.weight_scale"],
+            disk_tensors[f"{name}.weight_global_scale"],
+            int(mod.weight.shape[1]),
+            hblk=0,
+        )
+        rec_bf16 = torch.from_numpy(rec_f32).to(torch.bfloat16).to(torch.float32).numpy()
+        total_elems += w_bench_bf16.size
+        total_diffs += int(np.sum(w_bench_bf16 != rec_bf16))
+
+    # Also check fused 3D MoE experts if Transformers 5.x fused layout is active
+    for name, mod in fused_b:
+        n_exp = int(mod.num_experts)
+        for e in range(n_exp):
+            gu_b = mod.gate_up_proj[e].detach().cpu().to(torch.float32).numpy()
+            half_n = gu_b.shape[0] // 2
+            g_name = f"{name}.{e}.gate_proj"
+            u_name = f"{name}.{e}.up_proj"
+            d_name = f"{name}.{e}.down_proj"
+            rec_g = euq_convert.dequant_nvfp4_from_disk_tensors(
+                euq_c, disk_tensors[f"{g_name}.weight_packed"], disk_tensors[f"{g_name}.weight_scale"],
+                disk_tensors[f"{g_name}.weight_global_scale"], int(gu_b.shape[1]), hblk=0,
+            )
+            rec_u = euq_convert.dequant_nvfp4_from_disk_tensors(
+                euq_c, disk_tensors[f"{u_name}.weight_packed"], disk_tensors[f"{u_name}.weight_scale"],
+                disk_tensors[f"{u_name}.weight_global_scale"], int(gu_b.shape[1]), hblk=0,
+            )
+            rec_gu = np.concatenate([rec_g, rec_u], axis=0)
+            rec_gu_bf16 = torch.from_numpy(rec_gu).to(torch.bfloat16).to(torch.float32).numpy()
+            total_elems += gu_b.size
+            total_diffs += int(np.sum(gu_b != rec_gu_bf16))
+
+            dn_b = mod.down_proj[e].detach().cpu().to(torch.float32).numpy()
+            rec_dn = euq_convert.dequant_nvfp4_from_disk_tensors(
+                euq_c, disk_tensors[f"{d_name}.weight_packed"], disk_tensors[f"{d_name}.weight_scale"],
+                disk_tensors[f"{d_name}.weight_global_scale"], int(dn_b.shape[1]), hblk=0,
+            )
+            rec_dn_bf16 = torch.from_numpy(rec_dn).to(torch.bfloat16).to(torch.float32).numpy()
+            total_elems += dn_b.size
+            total_diffs += int(np.sum(dn_b != rec_dn_bf16))
+    store_b.close()
+    assert total_diffs == 0, f"Olmoe stock round-trip mismatch: {total_diffs}/{total_elems} diffs"
+
+    # 5. Rotated H16 HF checkpoint differential (declared FP32/BF16 unrotation tolerance <= 1e-3)
+    out_nv_h16 = tmp / "out_olmoe_h16"
+    cmd_h16 = [
+        sys.executable, str(REPO / "tools/euq_convert.py"),
+        "--model", str(olmoe_dir), "--out", str(out_nv_h16),
+        "--format", "nvfp4-plus", "--rotation", "hadamard16",
+        "--calib-file", str(calib_txt), "--calib-seqs", "4", "--calib-seq-len", "16",
+        "--calib-prefix", "prefix test ",
+        "--verify", "--device", "cpu", "--lib", str(lib_path),
+    ]
+    if not has_ct:
+        cmd_h16.append("--allow-unvalidated-schema")
+    p_h16 = subprocess.run(cmd_h16, capture_output=True, text=True)
+    assert p_h16.returncode == 0, f"euq_convert h16 failed:\n{p_h16.stdout}\n{p_h16.stderr}"
+
+    m_bench2 = AutoModelForCausalLM.from_pretrained(str(olmoe_dir), dtype=torch.bfloat16)
+    ctrl2, linears_b2, _, store_b2 = make_controller(tmp, "olmoe_p04_h16", m_bench2, euq_b)
+    ctrl2.apply_method("euq_nvfp4_plus", rms_bench, {}, rms_bench)
+    disk_h16 = {}
+    with safe_open(str(out_nv_h16 / "model.safetensors"), framework="pt", device="cpu") as f:
+        for k in f.keys():
+            disk_h16[k] = f.get_tensor(k)
+    max_h16_diff = 0.0
+    for name, mod in linears_b2:
+        w_bench_bf16 = mod.weight.detach().cpu().to(torch.float32).numpy()
+        rec_f32 = euq_convert.dequant_nvfp4_from_disk_tensors(
+            euq_c,
+            disk_h16[f"{name}.weight_packed"],
+            disk_h16[f"{name}.weight_scale"],
+            disk_h16[f"{name}.weight_global_scale"],
+            int(mod.weight.shape[1]),
+            hblk=16,
+            t_chan_scale=disk_h16[f"{name}.euq_chan_scale"],
+        )
+        rec_bf16 = torch.from_numpy(rec_f32).to(torch.bfloat16).to(torch.float32).numpy()
+        max_h16_diff = max(max_h16_diff, float(np.max(np.abs(w_bench_bf16 - rec_bf16))))
+    store_b2.close()
+    assert max_h16_diff <= 1e-3, f"Rotated H16 round-trip exceeded tolerance 1e-3: {max_h16_diff:.3e}"
+    print(f"  PASS [P0.4/P0.5/P0.6] 48x17=0/816 | Olmoe stock=0/{total_elems} | H16 max_diff={max_h16_diff:.2e} | 126/126 | tick=111")
+    return out_nv_stock
+
+
+def test_p07_causal_static_w4a4(tmp: Path, mistral_dir: Path, lib_path: Path):
+    print("[P0.7] Causal-static W4A4 future-token invariance (1e6 row) & fail-closed missing-amax...")
+    euq_b = bench.EuqLib(str(lib_path))
+    ctx = bench.GpuW4A4Context(euq_b, torch.device("cpu"))
+
+    row0 = torch.ones((1, 16), dtype=torch.float32)
+    row_big = torch.cat([row0, torch.full((1, 16), 1e6, dtype=torch.float32)], dim=0)
+    static_gs = 1.0 / (6.0 * 448.0)
+    for mode in ("rtn", "46", "euq_plus"):
+        q_a = ctx.quantize_act(row0, mode, fixed_gs=static_gs, allow_dynamic_fallback=False)
+        q_b = ctx.quantize_act(row_big, mode, fixed_gs=static_gs, allow_dynamic_fallback=False)[0:1]
+        assert torch.equal(q_a, q_b), f"Future-token leakage detected in static {mode}"
+
+    # Verify invalid/missing static scales fail closed
+    for bad_gs in (None, 0.0, -1.0, float("nan")):
+        failed = False
+        try:
+            ctx.quantize_act(row0, "rtn", fixed_gs=bad_gs, allow_dynamic_fallback=False)
+        except RuntimeError:
+            failed = True
+        assert failed, f"Expected static quantize_act(fixed_gs={bad_gs}) to fail closed"
+
+    from transformers import AutoModelForCausalLM
+    m = AutoModelForCausalLM.from_pretrained(str(mistral_dir), dtype=torch.bfloat16)
+    ctrl, _, _, store = make_controller(tmp, "mistral_p07", m, euq_b)
+    try:
+        failed_partial = False
+        try:
+            ctrl.apply_method("nvfp4_rtn_w4a4", {}, {"model.layers.0.self_attn.q_proj": 1.5}, {})
+        except RuntimeError as e:
+            failed_partial = "amax" in str(e).lower()
+        assert failed_partial, "Expected missing linear amax under static W4A4 to fail closed"
+    finally:
+        store.close()
+    print("  PASS [P0.7]")
+
+
+def test_p08_verify_negative_controls(
+    tmp: Path, mistral_dir: Path, calib_txt: Path, valid_nv_dir: Path, lib_path: Path, cli_path: Path
+):
+    print("[P0.8] Metadata-bound SHA-256, config consistency, schema fail-closed, skipped=null, & .eukc controls...")
+    has_ct = importlib.util.find_spec("compressed_tensors") is not None
+
+    # 1. tensor_meta_sha256 catches shape, dtype, and name tampering with identical bytes
+    raw = torch.arange(256, dtype=torch.bfloat16)
+    t_16x16 = raw.reshape(16, 16)
+    t_8x32 = raw.reshape(8, 32)
+    t_i16 = t_16x16.view(torch.int16)
+    h_base = euq_convert.tensor_meta_sha256("norm.weight", t_16x16)
+    h_shape = euq_convert.tensor_meta_sha256("norm.weight", t_8x32)
+    h_dtype = euq_convert.tensor_meta_sha256("norm.weight", t_i16)
+    h_name = euq_convert.tensor_meta_sha256("other.weight", t_16x16)
+    assert len({h_base, h_shape, h_dtype, h_name}) == 4, "tensor_meta_sha256 collision across shape/dtype/name!"
+
+    # 2. Config consistency negative controls (W4A16 tensors + W4A4 config, empty config_groups, etc.)
+    disk_cfg = json.loads((valid_nv_dir / "config.json").read_text())
+    good_qcfg = copy.deepcopy(disk_cfg["quantization_config"])
+    v_mats = int(json.loads((valid_nv_dir / "euq_manifest.json").read_text())["n_quant_matrices"])
+
+    # Valid W4A16 passes
+    ok_schema = euq_convert.validate_serialized_nvfp4_config(
+        disk_cfg, good_qcfg, expected_w4a4=False, verified_tensors=v_mats,
+        input_global_scale_count=0, allow_unvalidated_schema=(not has_ct),
+    )
+    assert ok_schema == has_ct
+
+    # Negative: W4A16 tensors paired with W4A4 config (even if passed as both disk & expected!)
+    w4a4_cfg = copy.deepcopy(disk_cfg)
+    w4a4_cfg["quantization_config"]["config_groups"]["group_0"]["input_activations"] = {
+        "num_bits": 4, "type": "float", "symmetric": True,
+        "dynamic": "local", "strategy": "tensor_group", "group_size": 16,
+    }
+    for exp_q, exp_flag in ((good_qcfg, False), (w4a4_cfg["quantization_config"], True)):
+        rejected = False
+        try:
+            euq_convert.validate_serialized_nvfp4_config(
+                w4a4_cfg, exp_q, expected_w4a4=exp_flag, verified_tensors=v_mats,
+                input_global_scale_count=0, allow_unvalidated_schema=True,
+            )
+        except RuntimeError:
+            rejected = True
+        assert rejected, "W4A16 tensors paired with W4A4 config MUST fail closed!"
+
+    # Negative: W4A16 config with unexpected input_global_scale tensors
+    rejected_extra_in = False
+    try:
+        euq_convert.validate_serialized_nvfp4_config(
+            disk_cfg, good_qcfg, expected_w4a4=False, verified_tensors=v_mats,
+            input_global_scale_count=v_mats, allow_unvalidated_schema=True,
+        )
+    except RuntimeError:
+        rejected_extra_in = True
+    assert rejected_extra_in, "W4A16 config with stray input_global_scale tensors MUST fail closed!"
+
+    # Negative: empty config_groups: {} (even if passed as both disk & expected!)
+    empty_grp_cfg = copy.deepcopy(disk_cfg)
+    empty_grp_cfg["quantization_config"]["config_groups"] = {}
+    for exp_q in (good_qcfg, empty_grp_cfg["quantization_config"]):
+        rejected_empty = False
+        try:
+            euq_convert.validate_serialized_nvfp4_config(
+                empty_grp_cfg, exp_q, expected_w4a4=False, verified_tensors=v_mats,
+                input_global_scale_count=0, allow_unvalidated_schema=True,
+            )
+        except RuntimeError:
+            rejected_empty = True
+        assert rejected_empty, "Empty config_groups: {} MUST fail closed!"
+
+    # 3. 0 discovered quant targets MUST fail closed
+    from transformers import MistralConfig, MistralForCausalLM
+    zero_dir = tmp / "zero_target_model"
+    cfg0 = MistralConfig(
+        vocab_size=32, hidden_size=32, intermediate_size=64,
+        num_hidden_layers=0, num_attention_heads=2, num_key_value_heads=2,
+        tie_word_embeddings=False, eos_token_id=2, bos_token_id=1,
+    )
+    MistralForCausalLM(cfg0).to(torch.bfloat16).save_pretrained(str(zero_dir))
+    make_tiny_tokenizer(zero_dir)
+    p0 = subprocess.run(
+        [
+            sys.executable, str(REPO / "tools/euq_convert.py"),
+            "--model", str(zero_dir), "--out", str(tmp / "out_zero"),
+            "--format", "nvfp4-stock", "--no-calib", "--verify",
+            "--device", "cpu", "--lib", str(lib_path),
+        ],
+        capture_output=True, text=True,
+    )
+    assert p0.returncode != 0 and "no quantizable" in (p0.stderr + p0.stdout).lower()
+
+    # 4. Missing schema validator fails closed; --allow-unvalidated-schema records INCOMPLETE (never PASS)
+    no_ct_env = make_no_ct_env(tmp)
+    p_noct = subprocess.run(
+        [
+            sys.executable, str(REPO / "tools/euq_convert.py"),
+            "--model", str(mistral_dir), "--out", str(tmp / "out_noct_fail"),
+            "--format", "nvfp4-stock", "--no-calib", "--verify",
+            "--device", "cpu", "--lib", str(lib_path),
+        ],
+        capture_output=True, text=True, env=no_ct_env,
+    )
+    assert p_noct.returncode != 0, "Expected --verify without compressed_tensors to fail closed!"
+
+    out_allow = tmp / "out_noct_allow"
+    p_allow = subprocess.run(
+        [
+            sys.executable, str(REPO / "tools/euq_convert.py"),
+            "--model", str(mistral_dir), "--out", str(out_allow),
+            "--format", "nvfp4-stock", "--no-calib", "--verify", "--allow-unvalidated-schema",
+            "--device", "cpu", "--lib", str(lib_path),
+        ],
+        capture_output=True, text=True, env=no_ct_env,
+    )
+    assert p_allow.returncode == 0, p_allow.stderr
+    m_allow = json.loads((out_allow / "euq_manifest.json").read_text())
+    assert m_allow["verification"]["status"] == "INCOMPLETE_NO_SCHEMA_VALIDATOR"
+    assert m_allow["verification"]["compressed_tensors_schema_validated"] is False
+
+    # 5. Skipped verification MUST report max_abs_err=None (never 0.0!) on BOTH NVFP4 and .eukc
+    out_skip_nv = tmp / "out_skip_nv"
+    p_sk1 = subprocess.run(
+        [
+            sys.executable, str(REPO / "tools/euq_convert.py"),
+            "--model", str(mistral_dir), "--out", str(out_skip_nv),
+            "--format", "nvfp4-stock", "--no-calib", "--device", "cpu", "--lib", str(lib_path),
+        ],
+        capture_output=True, text=True,
+    )
+    assert p_sk1.returncode == 0, p_sk1.stderr
+    ms1 = json.loads((out_skip_nv / "euq_manifest.json").read_text())
+    assert ms1["verification"]["status"] == "SKIPPED" and ms1["verification"]["max_abs_err"] is None
+    card_txt = (out_skip_nv / "README.md").read_text()
+    assert "OlmoeForCausalLM" in card_txt and "verification skipped" in card_txt
+
+    out_skip_ek = tmp / "out_skip_ek"
+    p_sk2 = subprocess.run(
+        [
+            sys.executable, str(REPO / "tools/euq_convert.py"),
+            "--model", str(mistral_dir), "--out", str(out_skip_ek),
+            "--format", "eukc-lm4", "--no-calib", "--device", "cpu", "--lib", str(lib_path),
+        ],
+        capture_output=True, text=True,
+    )
+    assert p_sk2.returncode == 0, p_sk2.stderr
+    ms2 = json.loads((out_skip_ek / "euq_manifest.json").read_text())
+    assert ms2["verification"]["status"] == "SKIPPED" and ms2["verification"]["max_abs_err"] is None
+
+    # 6. .eukc verified archive: EUQ_VERDICT_UNVERIFIED, max_abs_err=None, --strict refuses, tamper fails
+    out_eukc = tmp / "out_mistral_eukc"
+    pe = subprocess.run(
+        [
+            sys.executable, str(REPO / "tools/euq_convert.py"),
+            "--model", str(mistral_dir), "--out", str(out_eukc),
+            "--format", "eukc-lm4",
+            "--calib-file", str(calib_txt), "--calib-seqs", "2", "--calib-seq-len", "12",
+            "--verify", "--device", "cpu", "--lib", str(lib_path),
+        ],
+        capture_output=True, text=True,
+    )
+    assert pe.returncode == 0, pe.stderr
+    me = json.loads((out_eukc / "euq_manifest.json").read_text())
+    assert me["verification"]["status"] == "PASS"
+    assert me["verification"]["max_abs_err"] is None
+    assert me["verification"]["eukc_cli_verify"]["verdict"] == "UNVERIFIED"
+
+    eukc_file = out_eukc / "model.eukc"
+    assert subprocess.run([str(cli_path), "verify", str(eukc_file), "--json"], capture_output=True).returncode == 0
+    assert subprocess.run([str(cli_path), "verify", str(eukc_file), "--strict"], capture_output=True).returncode != 0
+    tampered = tmp / "tampered.eukc"
+    blob = bytearray(eukc_file.read_bytes())
+    blob[-17] ^= 0xFF
+    tampered.write_bytes(bytes(blob))
+    assert subprocess.run([str(cli_path), "verify", str(tampered), "--json"], capture_output=True).returncode != 0
+    print("  PASS [P0.8]")
+
+
+def test_p010_provenance_ordering_and_colab(tmp: Path, mistral_dir: Path):
+    print("[P0.10] Append-mode & imatrix provenance binding, bf16 ordering, & Colab notebook...")
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    cfg = AutoConfig.from_pretrained(str(mistral_dir))
+    m1 = AutoModelForCausalLM.from_pretrained(str(mistral_dir), dtype=torch.bfloat16)
+    m2 = AutoModelForCausalLM.from_pretrained(str(mistral_dir), dtype=torch.bfloat16)
+    fp1 = euq_graph.compute_checkpoint_fingerprint(cfg, m1)
+    fp2 = euq_graph.compute_checkpoint_fingerprint(cfg, m2)
+    assert fp1 == fp2, "Checkpoint fingerprint not deterministic on identical weights!"
+
+    # Mutate 1 weight element under the SAME model label & architecture -> fingerprint MUST change!
+    with torch.no_grad():
+        m2.model.layers[0].self_attn.q_proj.weight[0, 0] += 0.25
+    fp_mut = euq_graph.compute_checkpoint_fingerprint(cfg, m2)
+    assert fp_mut != fp1, "Checkpoint fingerprint FAILED to detect weight swap under same label!"
+
+    # Build a valid base provenance dict matching APPEND_PROVENANCE_KEYS
+    base_prov = {k: f"val_{k}" for k in bench.APPEND_PROVENANCE_KEYS}
+    base_prov["schema_version"] = 2
+    base_prov["checkpoint_fingerprint"] = fp1
+    base_prov["calib_seqs"] = 4
+    base_prov["calib_seq_len"] = 32
+    base_prov["eval_sqnr_seqs"] = 4
+    base_prov["exec_generated_python"] = False
+    base_prov["torch_version"] = torch.__version__
+
+    base_payload = {
+        "model_label": "Tiny-Mistral",
+        "architecture": "MistralForCausalLM",
+        "methods_order": ["bf16", "nvfp4_rtn"],
+        "provenance": copy.deepcopy(base_prov),
+        "results": {"bf16": {"wikitext2_test": {"ppl": 10.0}}},
+    }
+    # Exact match passes
+    bench.verify_append_provenance(base_payload, "Tiny-Mistral", "MistralForCausalLM", base_prov)
+
+    # Every single mutation MUST fail closed!
+    mutations = [
+        ("model_label", lambda p, pr: (p.__setitem__("model_label", "Other"), None)),
+        ("calib_seqs", lambda p, pr: (None, pr.__setitem__("calib_seqs", 8))),
+        ("exec_generated_python", lambda p, pr: (None, pr.__setitem__("exec_generated_python", True))),
+        ("checkpoint_fingerprint", lambda p, pr: (None, pr.__setitem__("checkpoint_fingerprint", fp_mut))),
+        ("torch_version", lambda p, pr: (None, pr.__setitem__("torch_version", "9.9.9+fake"))),
+        ("imatrix_sha256", lambda p, pr: (None, pr.__setitem__("imatrix_sha256", "0" * 64))),
+        ("bf16_ordering", lambda p, pr: (p.__setitem__("methods_order", ["nvfp4_rtn", "bf16"]), None)),
+    ]
+    for tag, mutator in mutations:
+        p_copy = copy.deepcopy(base_payload)
+        pr_copy = copy.deepcopy(base_prov)
+        mutator(p_copy, pr_copy)
+        rejected = False
+        try:
+            bench.verify_append_provenance(p_copy, "Tiny-Mistral", "MistralForCausalLM", pr_copy)
+        except SystemExit:
+            rejected = True
+        assert rejected, f"--append-to FAILED to reject mismatch on {tag}!"
+
+    # Cached imatrix provenance binding
+    imat_prov = {k: base_prov[k] for k in bench.IMATRIX_PROVENANCE_KEYS}
+    bench.verify_imatrix_provenance({"provenance": copy.deepcopy(imat_prov)}, imat_prov)
+    for bad_k, bad_v in (("checkpoint_fingerprint", fp_mut), ("calib_seqs", 99), ("ppl_prefix", "diff")):
+        bad_exp = copy.deepcopy(imat_prov)
+        bad_exp[bad_k] = bad_v
+        rej = False
+        try:
+            bench.verify_imatrix_provenance({"provenance": copy.deepcopy(imat_prov)}, bad_exp)
+        except SystemExit:
+            rej = True
+        assert rej, f"Cached imatrix provenance FAILED to reject {bad_k}!"
+
+    # Colab notebook JSON, AST, and content assertions
+    nb = json.loads((REPO / "notebooks/euq_convert_colab.ipynb").read_text())
+    all_text = "\n".join("".join(c["source"]) for c in nb["cells"])
+    assert "Tested Dependency Ranges" in all_text and "Pinned Dependencies" not in all_text
+    assert '"fetch", "--tags", "origin"' in all_text and '"checkout", "--detach", REPO_REF' in all_text
+    assert 'MODEL_ID = "allenai/OLMoE-1B-7B-0924"' in all_text
+    assert "available_host_ram_gib" in all_text
+    for idx, cell in enumerate(nb["cells"]):
+        if cell["cell_type"] == "code":
+            cleaned = "\n".join(
+                ln for ln in "".join(cell["source"]).splitlines()
+                if not ln.lstrip().startswith(("!", "%"))
+            )
+            ast.parse(cleaned, filename=f"colab_cell_{idx}.py")
+    print("  PASS [P0.10]")
+
+
+def test_new_p011_opt_in_and_nonce_hardening():
+    print("[NEW-P0.11] Opt-in generated-Python execution & cryptographic nonce sandbox...")
+    valid_code = """Here is the O(n log n) solution:
+```python
+def merge_intervals(intervals):
+    intervals.sort()
+    out = []
+    for s, e in intervals:
+        if not out or s > out[-1][1]:
+            out.append([s, e])
+        else:
+            out[-1][1] = max(out[-1][1], e)
+    return out
+```
+"""
+    ok_skip, msg_skip = bench.check_prompt_quality("p5_code_merge_intervals", valid_code)
+    assert ok_skip is True and "skipped" in msg_skip.lower(), (ok_skip, msg_skip)
+
+    ok_exec, msg_exec = bench.check_prompt_quality(
+        "p5_code_merge_intervals", valid_code, exec_generated_python=True
+    )
+    assert ok_exec is True and "6/6" in msg_exec, (ok_exec, msg_exec)
+
+    # Spoofed sys.exit(0) printing fake PASS 6/6 MUST fail (and NOT via SyntaxError)
+    spoof_1 = 'import sys\nprint("PASS 6/6")\nsys.exit(0)\ndef merge_intervals(intervals): return []\n'
+    ok_s1, msg_s1 = euq_graph.run_merge_intervals_unit_tests(spoof_1)
+    assert ok_s1 is False and "syntax" not in msg_s1.lower(), (ok_s1, msg_s1)
+
+    # Spoofed JSON with wrong nonce MUST fail
+    spoof_2 = (
+        'import json, sys\n'
+        'print(json.dumps({"nonce": "deadbeef", "ok": True, "passed": 6, "total": 6}))\n'
+        'sys.exit(0)\ndef merge_intervals(intervals): return []\n'
+    )
+    ok_s2, msg_s2 = euq_graph.run_merge_intervals_unit_tests(spoof_2)
+    assert ok_s2 is False and "syntax" not in msg_s2.lower(), (ok_s2, msg_s2)
+
+    # Scrubbed environment check
+    os.environ["EUQ_AUDIT_ENV_CANARY"] = "must_not_leak"
+    try:
+        probe = (
+            'import os\n'
+            'def merge_intervals(intervals):\n'
+            '    if "EUQ_AUDIT_ENV_CANARY" in os.environ: raise RuntimeError("LEAK")\n'
+            '    intervals.sort()\n'
+            '    out = []\n'
+            '    for s, e in intervals:\n'
+            '        if not out or s > out[-1][1]: out.append([s, e])\n'
+            '        else: out[-1][1] = max(out[-1][1], e)\n'
+            '    return out\n'
+        )
+        ok_env, msg_env = euq_graph.run_merge_intervals_unit_tests(probe)
+        assert ok_env is True, msg_env
+    finally:
+        os.environ.pop("EUQ_AUDIT_ENV_CANARY", None)
+    print("  PASS [NEW-P0.11]")
+
+
+def test_new_p012_moe_tier12_and_fail_closed(tmp: Path, olmoe_dir: Path, calib_txt: Path, lib_path: Path):
+    print("[NEW-P0.12] MoE Q3H routing, contradictory --tier 12gb --format eukc-lm4 rejection, & bench fail-closed...")
+    euq_b = bench.EuqLib(str(lib_path))
+
+    # 1. Contradictory CLI: --tier 12gb --format eukc-lm4 MUST fail closed BEFORE model load!
+    p_contra = subprocess.run(
+        [
+            sys.executable, str(REPO / "tools/euq_convert.py"),
+            "--model", str(olmoe_dir), "--out", str(tmp / "out_contra"),
+            "--tier", "12gb", "--format", "eukc-lm4", "--no-calib",
+            "--device", "cpu", "--lib", str(lib_path),
+        ],
+        capture_output=True, text=True,
+    )
+    assert p_contra.returncode != 0 and "eukc-12gb" in (p_contra.stderr + p_contra.stdout), p_contra.stderr
+
+    # 2. Valid --tier 12gb --format eukc-12gb on OlmoeForCausalLM routes experts -> Q3H
+    out_12g = tmp / "out_olmoe_12g"
+    p_ok = subprocess.run(
+        [
+            sys.executable, str(REPO / "tools/euq_convert.py"),
+            "--model", str(olmoe_dir), "--out", str(out_12g),
+            "--tier", "12gb", "--format", "eukc-12gb",
+            "--calib-file", str(calib_txt), "--calib-seqs", "2", "--calib-seq-len", "12",
+            "--verify", "--device", "cpu", "--lib", str(lib_path),
+        ],
+        capture_output=True, text=True,
+    )
+    assert p_ok.returncode == 0, f"eukc-12gb failed:\n{p_ok.stdout}\n{p_ok.stderr}"
+    man = json.loads((out_12g / "euq_manifest.json").read_text())
+    hist = man["codec_histogram"]
+    assert hist["q3h_count"] > 0 and hist["lm4_count"] == 8, hist
+
+    # 3. Synthetic unfused ModuleList MoE check (always exercises unfused path on both Transformers 4.x and 5.x!)
+    class UnfusedExpert(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(64, 64, bias=False)
+            self.up_proj = nn.Linear(64, 64, bias=False)
+            self.down_proj = nn.Linear(64, 64, bias=False)
+
+    class UnfusedLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(64, 64, bias=False)
+            self.mlp = nn.Module()
+            self.mlp.gate = nn.Linear(64, 4, bias=False)
+            self.mlp.experts = nn.ModuleList([UnfusedExpert() for _ in range(4)])
+
+    class UnfusedMoEModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = type("Cfg", (), {"num_experts": 4})()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([UnfusedLayer()])
+
+    um = UnfusedMoEModel().to(torch.bfloat16)
+    ctrl_u, _, _, store_u = make_controller(tmp, "unfused_p012", um, euq_b)
+    try:
+        res_u = ctrl_u.apply_method("euq_12g_mix", {}, {}, {})
+        assert res_u["codec_histogram"] == {"lm4_count": 1, "q3h_count": 12}, res_u["codec_histogram"]
+    finally:
+        store_u.close()
+
+    # 4. Benchmark euq_12g_mix fail-closed guard when MoE model has 0 recognized Q3H expert matrices!
+    class UnrecognizedMoEModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = type("Cfg", (), {"num_experts": 8})()
+            self.model = nn.Module()
+            lay = nn.Module()
+            lay.self_attn = nn.Module()
+            lay.self_attn.q_proj = nn.Linear(64, 64, bias=False)
+            self.model.layers = nn.ModuleList([lay])
+
+    bad_m = UnrecognizedMoEModel().to(torch.bfloat16)
+    ctrl_bad, _, _, store_bad = make_controller(tmp, "bad_moe_p012", bad_m, euq_b)
+    try:
+        failed_zero_q3h = False
+        try:
+            ctrl_bad.apply_method("euq_12g_mix", {}, {}, {})
+        except RuntimeError as e:
+            failed_zero_q3h = "q3h" in str(e).lower()
+        assert failed_zero_q3h, "Expected bench euq_12g_mix to fail closed when MoE model yields q3h_count == 0!"
+    finally:
+        store_bad.close()
+    print(f"  PASS [NEW-P0.12] Olmoe hist={hist} | Unfused ModuleList hist=12 Q3H + 1 LM4 | fail-closed verified")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="EUQ v2.1 Python audit regression & negative-control suite")
+    ap.add_argument("--lib", default=os.environ.get("EUQ_LIB_PATH"), help="Path to libeuq_imix.so/.dylib")
+    ap.add_argument("--cli", default=os.environ.get("EUQ_CLI_PATH"), help="Path to euq-cli binary")
+    args = ap.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix="euq_python_audit_") as td:
+        tmp = Path(td)
+        lib_path, cli_path = resolve_or_build_artifacts(args.lib, args.cli, tmp)
+        mistral_dir = tmp / "tiny_mistral"
+        olmoe_dir = tmp / "tiny_olmoe"
+        make_tiny_mistral(mistral_dir)
+        make_tiny_olmoe(olmoe_dir, sparse_router=True)
+        calib_txt = tmp / "calib.txt"
+        calib_txt.write_text(
+            ("the quick brown fox jumps over lazy dog alpha beta gamma delta matrix vector scale norm " * 24) + "\n",
+            encoding="utf-8",
+        )
+
+        test_p02_cpu_aliasing_and_w4a4_guards(tmp, mistral_dir, calib_txt, lib_path)
+        valid_nv = test_p04_p05_p06_parity_and_hf_roundtrip(tmp, olmoe_dir, calib_txt, lib_path)
+        test_p07_causal_static_w4a4(tmp, mistral_dir, lib_path)
+        test_p08_verify_negative_controls(tmp, mistral_dir, calib_txt, valid_nv, lib_path, cli_path)
+        test_p010_provenance_ordering_and_colab(tmp, mistral_dir)
+        test_new_p011_opt_in_and_nonce_hardening()
+        test_new_p012_moe_tier12_and_fail_closed(tmp, olmoe_dir, calib_txt, lib_path)
+
+    print("\n=== ALL EUQ v2.1 PYTHON AUDIT CONTROLS (P0.1-P0.12) PASSED ===")
+
+
+if __name__ == "__main__":
+    main()

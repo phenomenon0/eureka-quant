@@ -19,6 +19,9 @@ import torch
 import torch.nn as nn
 
 
+MIN_CALIB_OBS = 1
+MIN_FUSED_EXPERT_CALIB_OBS = 32
+
 _MOE_EXPERT_LINEAR_RE = re.compile(
     r"(?:\.experts\.\d+\.(?:gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)|"
     r"\.block_sparse_moe\.experts\.\d+\.[A-Za-z0-9_]+)$"
@@ -29,6 +32,45 @@ def is_moe_expert_linear_name(name: str) -> bool:
     """Returns True if an unfused `nn.Linear` module belongs to a routed MoE expert
     (e.g. OLMoE/Mixtral/Qwen-MoE under Transformers 4.x `ModuleList` layouts)."""
     return bool(_MOE_EXPERT_LINEAR_RE.search(name))
+
+
+def compute_checkpoint_fingerprint(cfg, model: nn.Module) -> str:
+    """Deterministic SHA-256 fingerprint binding model config AND every parameter's
+    name, shape, dtype, and raw tensor bytes (streamed 1 tensor at a time so
+    peak host RAM stays bounded even on 26B+ models)."""
+    h = hashlib.sha256()
+    cfg_dict = cfg.to_dict() if hasattr(cfg, "to_dict") else {}
+    h.update(b"CFG\0")
+    h.update(json.dumps(cfg_dict, sort_keys=True, default=str).encode("utf-8"))
+    for name, param in sorted(model.named_parameters(), key=lambda kv: kv[0]):
+        t_cpu = param.detach().to(device="cpu").contiguous()
+        header = f"|PARAM|{name}|{tuple(t_cpu.shape)}|{t_cpu.dtype}|".encode("utf-8")
+        h.update(header)
+        raw_u8 = t_cpu.view(torch.uint8).numpy()
+        h.update(memoryview(raw_u8).cast("B"))
+        del t_cpu, raw_u8
+    return h.hexdigest()
+
+
+def compute_imatrix_fingerprint(
+    rms_fit: dict[str, np.ndarray],
+    amax_fit: dict[str, float],
+    rms_eval: dict[str, np.ndarray],
+) -> str:
+    """Deterministic SHA-256 over all calibration & held-out SQNR imatrix arrays."""
+    h = hashlib.sha256()
+    for tag, mapping in (("fit_rms", rms_fit), ("eval_rms", rms_eval)):
+        h.update(f"|SECTION|{tag}|".encode("utf-8"))
+        for k in sorted(mapping.keys()):
+            arr = np.ascontiguousarray(mapping[k], dtype=np.float32)
+            h.update(f"{k}|{arr.shape}|{arr.dtype}|".encode("utf-8"))
+            h.update(memoryview(arr).cast("B"))
+    h.update(b"|SECTION|fit_amax|")
+    for k in sorted(amax_fit.keys()):
+        arr = np.array([float(amax_fit[k])], dtype=np.float32)
+        h.update(f"{k}|".encode("utf-8"))
+        h.update(memoryview(arr).cast("B"))
+    return h.hexdigest()
 
 
 @dataclass
