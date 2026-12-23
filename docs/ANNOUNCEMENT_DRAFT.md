@@ -39,11 +39,11 @@ Three offline steps run during conversion (`329.7 s` calibration + `199.9–255.
 
 ### Verified Post-Audit Results (v2.1 Receipts)
 
-All numbers below come from post-audit v2.1 receipts using exact `256`-bound `NVFP4-4/6`, common held-out `validation.txt` global energy-ratio SQNR (`valSQNR`) + unweighted SQNR (`uSQNR`), `512`-token greedy prose with opt-in isolated Python `merge_intervals` unit tests (`6/6` on prompt 5) and strict `108 loaves` math checks, and verified `0`-diff real serialized HF round-trip & padded `48x17` H16 parity.
+All numbers below come from post-audit v2.1 receipts using exact `256`-bound `NVFP4-4/6`, common held-out `validation.txt` global energy-ratio SQNR (`valSQNR`) + unweighted SQNR (`uSQNR`), `512`-token greedy prose with opt-in isolated Python `merge_intervals` unit tests (`6/6` on prompt 5) and strict `108 loaves` math checks, plus committed regression verification (`tests/test_euq_python_audit.py`: `0/131,072` stock NVFP4 diffs with exact folded RMSNorms and `<= 1e-3` rotated H16 tolerance on a real serialized HF `OlmoeForCausalLM` round-trip, and `0/816` padded `48x17` H16 diffs).
 
 #### 1. Flagship `google/gemma-4-26B-A4B-it` (`48.07 GiB` VLM / `47.00 GiB` Text Raw `BF16`)
 
-| Method | Payload bpw | Total / Text GiB | Common `valSQNR` (dB) | Common `uSQNR` (dB) | WT2 `2,044`-pos KL (`Top-1`) | Entropy `H` (`BF16 = 0.815`) | Prose `160`-pos KL (`Top-1`) | Executed Tasks / EOS |
+| Method | Payload bpw | Total / Text GiB | Common `valSQNR` (dB) | Common `uSQNR` (dB) | WT2 `2,044`-pos KL (`Top-1`) | Entropy `H` (`BF16 = 0.815`) | Prose `160`-pos KL (`Top-1`) | Tasks / EOS |
 |---|---:|---:|---:|---:|---|---:|---|---|
 | `NVFP4-RTN` | `4.50` | `15.29` / `14.22` | `20.586` | `20.463` | `0.19209` (`85.86%`) | `0.929` | `0.04203` (`94.38%`) | `5/5` / `4/5` |
 | `NVFP4-4/6` (`256`-bound) | `4.50` | `15.29` / `14.22` | `21.054` | `21.220` | `0.18795` (`86.45%`) | `0.915` | `0.03507` (`95.62%`) | `5/5` / `4/5` |
@@ -53,7 +53,7 @@ All numbers below come from post-audit v2.1 receipts using exact `256`-bound `NV
 | **`EUQ-12G` (`euq_12g_mix`)** | `3.32` | `11.92` / `10.85` | `20.805` | `14.549` | **`0.18375`** (`86.84%`) | `0.882` | `0.05256` (`95.62%`) | **`5/5` / `5/5`** |
 | `EUQ-3` (`euq_imix_q3h`) | `3.25` | `11.73` / `10.66` | `18.907` | `14.323` | `0.28183` (`83.07%`) | `1.000` | `0.10326` (`93.75%`) | `5/5` / `5/5` |
 
-Even with **zero Hadamard rotation**, `EUQ-NVFP4-Stock` cuts WikiText-2 KL by `52.0%` and prose KL by `53.1%` vs exact `256`-bound `NVFP4-4/6`, while beating `4/6` on both common held-out `valSQNR` (`+3.24 dB`) and unweighted `uSQNR` (`+0.26 dB`). Notice output entropy (`0.813` to `1.000` nats): on several noisier quants of this post-trained instruction model, distortion softens sharp output distributions (reducing raw Wikipedia PPL from `29.11` to `26.44` on `EUQ-3` even as `wt2KL` worsens to `0.2818`), so `wt2KL`, `H`, `valSQNR`, and executed tasks carry the real quality signal. `EUQ-12G` saves a matched `3.37 GiB` of estimated weight storage vs `NVFP4` (`10.85` vs `14.22 GiB` text-only; `11.92` vs `15.29 GiB` VLM) while matching `4/6`'s WikiText-2 KL (`0.18375` vs `0.18795`).
+Even with **zero Hadamard rotation**, `EUQ-NVFP4-Stock` cuts WikiText-2 KL by `52.0%` and prose KL by `53.1%` vs exact `256`-bound `NVFP4-4/6`, while beating `4/6` on both common held-out `valSQNR` (`+3.24 dB`) and unweighted `uSQNR` (`+0.26 dB`). Notice output entropy (`0.813` to `1.000` nats): on several noisier quants of this post-trained instruction model, distortion softens sharp output distributions (reducing raw Wikipedia PPL from `29.11` to `26.44` on `EUQ-3` even as `wt2KL` worsens to `0.2818`), so `wt2KL`, `H`, `valSQNR`, and `5/5` task checks (incl. `6/6` executed Python tests on prompt 5) carry the real quality signal. `EUQ-12G` saves a matched `3.37 GiB` of estimated weight storage vs `NVFP4` (`10.85` vs `14.22 GiB` text-only; `11.92` vs `15.29 GiB` VLM) while matching `4/6`'s WikiText-2 KL (`0.18375` vs `0.18795`).
 
 #### 2. Live Unmodified `vLLM 0.15.0` Serving Proof (`allenai/OLMoE-1B-7B`)
 
@@ -64,7 +64,7 @@ We exported `OLMoE-1B-7B` (`64`-expert MoE, `12.89 GiB` raw `BF16`) with `tools/
 
 #### 3. Native `.eukc v1` Flagship: `Inkling-2-Mini` (~55B Looped MoE, RTX 3090 Real Weights)
 
-Across all `6` evaluated cartridges (`SQ-20` `18.02 GiB` ref + `5` EUQ tiers, `ctx=4096`, `max_tokens=512`), every tier passes `5/5` surface integrity, `5/5` EOS, and `5/5` executed tasks (`6/6` Python `merge_intervals` unit tests + exact `108 loaves`) on **both** `plain_b1` and `dspark_tree5`:
+Across all `6` evaluated cartridges (`SQ-20` `18.02 GiB` ref + `5` EUQ tiers, `ctx=4096`, `max_tokens=512`), every tier passes `5/5` surface integrity, `5/5` EOS, and `5/5` task checks (incl. `6/6` executed Python `merge_intervals` unit tests on prompt 5 & strict `108 loaves`) on **both** `plain_b1` and `dspark_tree5`:
 - **`EUQ-iMix-BALANCED` (`12.48 GiB`, `13.46 / 13.85 GiB` exclusive PID VRAM):** `171.1 tok/s` plain / `190.9 tok/s` Tree-5, lowest balanced `160`-position KL (`0.03064`, `94.38%` Top-1).
 - **`EUQ-iMix-TURBO` (`10.86 GiB`, `H4`/`LM4`/`Q3H`/`Q25H` — distinct from Gemma `EUQ-12G`):** **`181.9 tok/s` plain (`1.68x` vs `SQ-20` `108.2`) / `212.8 tok/s` Tree-5 (`1.69x` vs `126.2`)**, `160`-pos KL `0.04587` (`-6.4%` vs uncalibrated `LoopMix-TURBO`, `p99` `-23.7%`, `95.62%` Top-1). Exclusive per-PID VRAM is **`11.84 GiB`** for plain decode at `ctx=4096` (`11.78 GiB` at `ctx=2048`, fitting `< 12.0 GiB` with a tight headless margin), while `+DSpark Tree-5` uses `12.22 GiB` (`12.13 GiB` at `ctx=2048`, exceeding `12.0 GiB`).
 - Separate Apple M3 Ultra Metal 4.1 **synthetic cold-DRAM** benchmarks measure `75.46` wall / `84.17` GPU tok/s B=1 for all-4-bit `M3U-PEAK` (`EUQ-4`) and `715–751 GB/s` on `Q8_SPLIT` micro-kernels; real-weight M3 Ultra `Inkling-2-Mini` inference remains queued.
@@ -125,7 +125,7 @@ On `Gemma-4-26B`, adding `Block-FWHT-16` (`EUQ-NVFP4+`) lifts held-out `valSQNR`
 Our mixed `EUQ-12G` recipe (`EUQ-4` attn + `EUQ-3` MoE, `3.32 bpw`, `10.85 GiB` est. text / `11.92 GiB` VLM — `3.37 GiB` smaller than NVFP4) matches `4.50 bpw` `4/6` on WikiText-2 KL (`0.1838` vs `0.1880`) with `5/5` task checks (incl. `6/6` executed Python tests on prompt 5 & strict `108 loaves` math).
 
 **5/6**
-On native `.eukc v1` `Inkling-2-Mini` (~55B Looped MoE, RTX 3090 real weights, balanced `160`-pos KL, `5/5` executed tasks on both plain and Tree-5):
+On native `.eukc v1` `Inkling-2-Mini` (~55B Looped MoE, RTX 3090 real weights, balanced `160`-pos KL, `5/5` task checks incl. `6/6` executed Python tests on prompt 5 on both plain and Tree-5):
 - `EUQ-iMix-BALANCED` (`12.48 GiB`): `171.1 / 190.9 tok/s`, `0.0306` KL
 - `EUQ-iMix-TURBO` (`10.86 GiB`): `181.9 tok/s` plain (`1.68x` vs `SQ-20`) / `212.8 tok/s` Tree-5 (`1.69x`), `11.84 GiB` exclusive per-PID VRAM plain (`<12 GiB` @ `ctx=4096`, `11.78 GiB` @ `ctx=2048`; `+DSpark` `12.22 GiB` > `12 GiB`).
 

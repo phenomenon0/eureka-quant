@@ -23,7 +23,7 @@
 
 ## Verified Post-Audit Receipts (EUQ v2.1)
 
-Full tables, methodology, self-tests (`126/126` E4M3FN midpoint parity, `132–145 dB` C11-vs-GPU dynamic-oracle `W4A4` parity, causal future-token invariance, and `0` diffs on real serialized HF round-trip & padded `48x17` H16 checks), and limitations live in [`docs/MULTI_MODEL_BF16_BENCHMARK.md`](docs/MULTI_MODEL_BF16_BENCHMARK.md) and [`docs/PROSE_EVAL_RECEIPTS.md`](docs/PROSE_EVAL_RECEIPTS.md).
+Full tables, methodology, historical Gemma startup self-tests (`126/126` E4M3FN midpoint parity, `137–145 dB` C11-vs-MPS dynamic-oracle `W4A4` parity), committed regression suite (`tests/test_euq_python_audit.py`: `132–135 dB` CPU parity, causal future-token invariance, `0/816` padded `48x17` H16 diffs, and real serialized HF `OlmoeForCausalLM` round-trip with `0/131,072` stock NVFP4 diffs and `<= 1e-3` rotated H16 tolerance), and limitations live in [`docs/MULTI_MODEL_BF16_BENCHMARK.md`](docs/MULTI_MODEL_BF16_BENCHMARK.md) and [`docs/PROSE_EVAL_RECEIPTS.md`](docs/PROSE_EVAL_RECEIPTS.md).
 
 ### 1. Flagship `google/gemma-4-26B-A4B-it` (`48.07 GiB` VLM / `47.00 GiB` Text Raw `BF16`, Apple M3 Ultra)
 
@@ -45,7 +45,7 @@ Disjoint `train.txt` calibration (`32,768` tok), common held-out `validation.txt
 
 ### 3. Native `.eukc v1` Flagship `Inkling-2-Mini` (~55B Looped MoE, RTX 3090 Real Weights)
 
-All `6` cartridges pass `5/5` surface coherence, `5/5` EOS, and `5/5` executed tasks (`6/6` Python unit tests + `108 loaves`) on **both** `plain_b1` and `dspark_tree5` (`ctx=4096`, `max_tokens=512`, balanced 5-prompt `160`-pos KL):
+All `6` cartridges pass `5/5` surface coherence, `5/5` EOS, and `5/5` task checks (incl. `6/6` executed Python unit tests on prompt 5 & strict `108 loaves`) on **both** `plain_b1` and `dspark_tree5` (`ctx=4096`, `max_tokens=512`, balanced 5-prompt `160`-pos KL):
 - **`EUQ-iMix-BALANCED` (`12.48 GiB`, `13.46 / 13.85 GiB` exclusive PID VRAM):** `171.1` plain / `190.9` Tree-5 tok/s, `160`-pos KL `0.03064` (best overall), `94.38%` Top-1.
 - **`EUQ-iMix-TURBO` (`10.86 GiB`, `H4`/`LM4`/`Q3H`/`Q25H`):** **`181.9 tok/s` plain (`1.68x` vs `SQ-20` `108.2`) / `212.8 tok/s` Tree-5 (`1.69x` vs `126.2`)**, `160`-pos KL `0.04587` (`-6.4%` vs uncalibrated `TURBO`, `p99` `-23.7%`, `95.62%` Top-1). Exclusive PID VRAM is `11.84 GiB` plain (`< 12.0 GiB` @ `ctx=4096`; `11.78 GiB` @ `ctx=2048`) and `12.22 GiB` with `+DSpark` (`> 12.0 GiB`; `12.13 GiB` @ `ctx=2048`).
 - *(Separate Apple M3 Ultra Metal 4.1 **synthetic cold-DRAM** micro-suite receipts live in [`docs/BENCHMARK_LEDGER.md`](docs/BENCHMARK_LEDGER.md): `75.46` wall / `84.17` GPU tok/s B=1 for `M3U-PEAK` and `715–751 GB/s` `Q8_SPLIT`; real-weight M3 Ultra inference remains queued.)*
@@ -98,7 +98,7 @@ For cloud conversion with tested dependency ranges and GPU/host-RAM preflight, o
 - [`tools/`](tools/) & [`notebooks/`](notebooks/): `tools/euq_graph.py` (shared RMSNorm folding & fusion-group planner), `tools/euq_convert.py` (HF exporter with O(1)-RAM disk `--verify`), `tools/bench_bf16_models.py`, and `notebooks/euq_convert_colab.ipynb`.
 - [`kernels/`](kernels/): Hand-tuned hardware kernels for CUDA (`kernels/cuda/`), Apple Metal 3/4.1 (`kernels/metal/`), Vulkan SPIR-V (`kernels/vulkan/`), and WebGPU WGSL (`kernels/webgpu/`).
 - [`lean/`](lean/): Standalone Lean `v4.37.1` proof library (`EurekaQuant.{Hadamard,QuantBit,EuqCartridge,Audit}` — `81` machine-checked algebraic, bit-packing, and layout theorems).
-- [`tests/`](tests/): C11 / CUDA unit, sanitizer, parity, and tamper suites (`test_euq_llm.c`, `test_euq_imix.c`, `euq_dit_test.c`, `euq_mm_test.c`).
+- [`tests/`](tests/): C11 / CUDA unit, sanitizer, parity, and tamper suites (`test_euq_llm.c`, `test_euq_imix.c`, `euq_dit_test.c`, `euq_mm_test.c`) plus standalone Python HF round-trip & audit regression suite (`test_euq_python_audit.py`).
 - [`docs/MULTI_MODEL_BF16_BENCHMARK.md`](docs/MULTI_MODEL_BF16_BENCHMARK.md): Post-audit v2.1 benchmark report (`Gemma-4-26B-A4B-it`, live `vLLM 0.15.0` `OLMoE-1B-7B`, native `Inkling-2-Mini`, and explicit missing-baseline caveats).
 - [`docs/PROSE_EVAL_RECEIPTS.md`](docs/PROSE_EVAL_RECEIPTS.md): Verbatim v2.1 `Inkling-2-Mini` `512`-token prose, executed Python tests, balanced `160`-pos KL, and exclusive PID VRAM receipts.
 - [`docs/EUQ_V2_IMIX_RESULTS.md`](docs/EUQ_V2_IMIX_RESULTS.md): Algorithmic derivation, synthetic A1–A4 outlier regimes, real-weight matrix benchmarks, and convex-hull knapsack allocator receipts.

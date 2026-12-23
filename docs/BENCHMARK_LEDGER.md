@@ -9,7 +9,7 @@ Every number in this ledger comes from a real-hardware run with its source recei
 - **Architecture:** `Inkling-2-Mini` (24 physical layers, 48 visits/token via `3×` looped core `L6..17`, 128 MoE experts / top-8 active, `V = 201k` vocab; baseline `Inkling-2-Mini-SQ-20.strata`, `18.0180 GiB` — itself a quantized baseline).
 - **Receipts:** `prose_results_v21.json` (v2.1 balanced 5-prompt `160`-pos KL, `512`-tok executed Python + `108 loaves` on both plain and Tree-5, exclusive per-PID `nvidia-smi` VRAM) and historical throughput matrix `peak_results.json`.
 
-### 1.1 v2.1 Real-Weight `Inkling-2-Mini` Speed, Balanced `160`-Pos KL, Executed Tasks & Exclusive PID VRAM (`ctx=4096`)
+### 1.1 v2.1 Real-Weight `Inkling-2-Mini` Speed, Balanced `160`-Pos KL, Task Checks & Exclusive PID VRAM (`ctx=4096`)
 
 | Cartridge | File (GiB) | Exclusive PID VRAM (Load / +DSpark) | Plain Coh / Task / EOS | Tree-5 Coh / Task / EOS | Plain B=1 (tok/s) | Tree-5 (tok/s) | Tree-5 Exact | `160`-pos KL (`p99`) | `160`-pos Top-1 |
 |---|---:|---:|---|---|---:|---:|---:|---:|---:|
@@ -50,7 +50,7 @@ Every number in this ledger comes from a real-hardware run with its source recei
 
 ## 3. Flagship Raw-`BF16` Evaluation (`google/gemma-4-26B-A4B-it`, Apple M3 Ultra)
 
-- **Artifact:** `v21_gemma4_26b_a4b_it.json` (Apple M3 Ultra 96 GB unified, 28-core POSIX `pthread` `libeuq_imix.dylib` + MPS; disjoint `train.txt` fit `329.66 s`, `validation.txt` common SQNR `149.89 s`, full `291,270`-token framed `test.txt`, `512`-tok task checks; startup self-tests `126/126` E4M3FN midpoints, `137.28–144.61 dB` dynamic W4A4 C11-vs-MPS oracle, `0` C-interface batch-vs-scalar diffs on the `48×128` self-test; real serialized HF round-trip & padded `48×17` H16 verified `0` diffs in regression tests).
+- **Artifact:** `v21_gemma4_26b_a4b_it.json` (Apple M3 Ultra 96 GB unified, 28-core POSIX `pthread` `libeuq_imix.dylib` + MPS; disjoint `train.txt` fit `329.66 s`, `validation.txt` common SQNR `149.89 s`, full `291,270`-token framed `test.txt`, `512`-tok task checks incl. `6/6` executed Python tests on prompt 5; historical `ea648f3` startup self-tests `126/126` E4M3FN midpoints, `137.28–144.61 dB` dynamic W4A4 C11-vs-MPS oracle, `0` C-interface batch-vs-scalar diffs on `48×128`; committed regression suite `tests/test_euq_python_audit.py` verifies `0/131,072` stock NVFP4 diffs with exact folded RMSNorms and `<= 1e-3` rotated H16 tolerance on a real serialized HF `OlmoeForCausalLM` round-trip plus `0/816` padded `48×17` H16 diffs).
 
 | Method | Payload bpw | Total / Text GiB | Quant (s) | Common `valSQNR` (dB) | Common `uSQNR` (dB) | Framed WT2 PPL | Entropy `H` | WT2 `2,044`-pos KL (`Top-1`) | Prose `160`-pos KL (`Top-1`) | Surf / Task / EOS |
 |---|---:|---:|---:|---:|---:|---:|---:|---|---|---|

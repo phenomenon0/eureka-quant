@@ -41,8 +41,7 @@ repacking preserves the existing `.eukc v1` decode format with no additional onl
      joint `INNER`/`OUTER` coordinate descent for `Q25H`), then emits bit-exact `.eukc v1` split planes.
    - Unchanged `euq_llm_gemv_q8`, CUDA `sm_86` `prmt.b32`/`IMMA`, and Metal 4.1 `SGMM` kernels execute
      the same `.eukc v1` byte layout without an extra online transform (single-run Inkling v2.1 plain
-     throughput `171.1` vs `172.9 tok/s`, `-1.06%`, within single-run variance; paired timing
-     equivalence unmeasured).
+     throughput `171.1` vs `172.9 tok/s`, `-1.06%`; paired repeated timing unmeasured).
    - Integrated directly into `euq_inkling_repack` via `--imatrix <file.eimx> [--imix-cd N] [--imix-alpha F]`
      (with optional exact algebraic SmoothQuant absorption into `F32` RMSNorm weights + verbatim small
      projections, and ridge-regularized $u_{\text{reg}} = \min(u_{\text{eff}}, 16\bar{u}) + 0.25\bar{u}$
