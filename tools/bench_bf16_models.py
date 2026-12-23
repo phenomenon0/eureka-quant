@@ -2308,19 +2308,24 @@ IMATRIX_PROVENANCE_KEYS = (
     "calib_seq_len",
     "eval_sqnr_seqs",
     "ppl_prefix",
+    "torch_version",
+    "transformers_version",
+    "exec_generated_python",
+    "imatrix_sha256",
 )
 
 
 def verify_imatrix_provenance(meta_bundle: dict, expected_imat_prov: dict) -> None:
     """Fail-closed check binding cached calibration/eval `.npz` artifacts to the
-    exact checkpoint weights, corpora, sequence counts, and framing prefix."""
+    exact checkpoint weights, corpora, sequence counts, framing prefix, software
+    versions, grading mode, and recomputed array payload digest (`imatrix_sha256`)."""
     saved_prov = meta_bundle.get("provenance")
     if not isinstance(saved_prov, dict):
         raise SystemExit(
-            "Cached imatrix is missing required provenance binding (checkpoint_fingerprint, splits, calib recipe). Re-collect!"
+            "Cached imatrix is missing required provenance binding (checkpoint_fingerprint, splits, calib recipe, imatrix_sha256). Re-collect!"
         )
     for k in IMATRIX_PROVENANCE_KEYS:
-        if saved_prov.get(k) != expected_imat_prov.get(k):
+        if k not in saved_prov or saved_prov.get(k) != expected_imat_prov.get(k):
             raise SystemExit(
                 f"Cached imatrix provenance mismatch on '{k}': saved={saved_prov.get(k)!r} vs current={expected_imat_prov.get(k)!r}"
             )
@@ -2506,7 +2511,7 @@ def main():
         # Collect or load BOTH disjoint splits:
         #   - rms_fit + amax_fit: STRICTLY from wikitext-2-raw-v1/train.txt (calibration only)
         #   - rms_eval: STRICTLY from wikitext-2-raw-v1/validation.txt (fair common SQNR eval only!)
-        expected_imat_prov = {k: provenance[k] for k in IMATRIX_PROVENANCE_KEYS}
+        expected_imat_base = {k: provenance[k] for k in IMATRIX_PROVENANCE_KEYS if k != "imatrix_sha256"}
         if args.load_imatrix and os.path.isfile(args.load_imatrix):
             npz = np.load(args.load_imatrix, allow_pickle=False)
             rms_fit = {k[len("fit_rms::"):]: npz[k].astype(np.float32) for k in npz.files if k.startswith("fit_rms::")}
@@ -2516,12 +2521,15 @@ def main():
                 raise SystemExit(
                     f"Cached imatrix {args.load_imatrix} is missing v2.1 disjoint fields (fit_rms/fit_amax/eval_rms). Re-collect!"
                 )
+            loaded_imat_sha = euq_graph.compute_imatrix_fingerprint(rms_fit, amax_fit, rms_eval)
+            expected_imat_prov = dict(expected_imat_base, imatrix_sha256=loaded_imat_sha)
             meta_bundle = json.loads(str(npz["__meta_json__"].item())) if "__meta_json__" in npz.files else {}
             verify_imatrix_provenance(meta_bundle, expected_imat_prov)
+            provenance["imatrix_sha256"] = loaded_imat_sha
             calib_meta = meta_bundle.get("fit", {"source": os.path.basename(args.load_imatrix)})
             eval_sqnr_meta = meta_bundle.get("eval", {"source": "wikitext-2-raw-v1/validation.txt"})
             print(
-                f"[bench] Loaded cached v2.1 stats (provenance verified): fit={len(rms_fit)} amax={len(amax_fit)} eval={len(rms_eval)}",
+                f"[bench] Loaded cached v2.1 stats (provenance & payload SHA verified): fit={len(rms_fit)} amax={len(amax_fit)} eval={len(rms_eval)}",
                 flush=True,
             )
         else:
@@ -2537,20 +2545,21 @@ def main():
                 source_label="wikitext-2-raw-v1/validation.txt", collect_amax=False,
             )
             print(f"[bench] Disjoint held-out SQNR eval stats (validation.txt): {eval_sqnr_meta}", flush=True)
+            imat_sha = euq_graph.compute_imatrix_fingerprint(rms_fit, amax_fit, rms_eval)
+            provenance["imatrix_sha256"] = imat_sha
             if args.save_imatrix:
                 os.makedirs(os.path.dirname(os.path.abspath(args.save_imatrix)), exist_ok=True)
+                saved_imat_prov = dict(expected_imat_base, imatrix_sha256=imat_sha)
                 payload_npz = {f"fit_rms::{k}": v for k, v in rms_fit.items()}
                 payload_npz.update({f"fit_amax::{k}": np.array(v, dtype=np.float32) for k, v in amax_fit.items()})
                 payload_npz.update({f"eval_rms::{k}": v for k, v in rms_eval.items()})
                 payload_npz["__meta_json__"] = np.array(json.dumps({
                     "fit": calib_meta,
                     "eval": eval_sqnr_meta,
-                    "provenance": expected_imat_prov,
+                    "provenance": saved_imat_prov,
                 }))
                 np.savez(args.save_imatrix, **payload_npz)
                 print(f"[bench] Saved v2.1 disjoint stats -> {args.save_imatrix}", flush=True)
-
-        provenance["imatrix_sha256"] = euq_graph.compute_imatrix_fingerprint(rms_fit, amax_fit, rms_eval)
 
         w4a4_ctx = GpuW4A4Context(euq, device)
         controller = ModelQuantController(

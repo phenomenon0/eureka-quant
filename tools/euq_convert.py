@@ -1048,9 +1048,13 @@ per-channel `euq_chan_scale` and `Block-FWHT-16` (`rht_seed=0x51A7F00D`, recorde
 evaluators. **Unmodified stock vLLM/SGLang cannot serve rotated weights directly** —
 for drop-in stock serving, export with `--format nvfp4-stock`."""
     else:
-        serve_block = """### Experimental `.eukc v1` Split-Plane Archive
+        if manifest["verification"].get("status") == "PASS":
+            eukc_line = "- `model.eukc`: CRC32C-verified quantized matrices (`EUQ-4` attention/dense + `EUQ-3` MoE experts for `--tier 12gb`)."
+        else:
+            eukc_line = "- `model.eukc`: Quantized matrices (`EUQ-4` attention/dense + `EUQ-3` MoE experts for `--tier 12gb`; verification skipped at export — run `euq-cli verify model.eukc --json`)."
+        serve_block = f"""### Experimental `.eukc v1` Split-Plane Archive
 This directory contains an experimental `.eukc v1` split-plane archive:
-- `model.eukc`: CRC32C-verified quantized matrices (`EUQ-4` attention/dense + `EUQ-3` MoE experts for `--tier 12gb`).
+{eukc_line}
 - `exempt_bf16.safetensors`: 100% of unquantized BF16 parameters (`embed_tokens`, `lm_head`, norms, routers, vision/audio towers).
 - `euq_manifest.json`: Full reversible `.eukc` tensor-name & original unpadded shape map.
 

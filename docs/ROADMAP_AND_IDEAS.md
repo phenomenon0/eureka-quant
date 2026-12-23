@@ -32,7 +32,7 @@ This roadmap is grounded directly in our post-audit v2.1 receipts (`Gemma-4-26B-
 
 **Completed (`euq_planner.{h,c}`, `tools/euq_graph.py`, `tools/euq_convert.py`, `notebooks/euq_convert_colab.ipynb`):**
 - `euq_hw_codec_prior()` + `euq_planner_build_{inkling,qwen4}()` + convex-hull greedy marginal-gain heuristic (`euq_knapsack_allocate`, not a globally optimal discrete IP solver).
-- Graph-aware RMSNorm folding + shared QKV & MoE `gate_proj`/`up_proj` fusion-group global scales (`0` mismatches in `vLLM 0.15.0`) + O(1)-RAM shard-by-shard fail-closed disk `--verify` (name/shape/dtype SHA-256 + disk-reloaded `config.json` exact equality & mode-matched `input_global_scale` validation) + committed HF round-trip audit suite (`tests/test_euq_python_audit.py`).
+- Graph-aware RMSNorm folding + shared QKV & MoE `gate_proj`/`up_proj` fusion-group global scales (`0` mismatches in `vLLM 0.15.0`) + O(1)-RAM shard-by-shard fail-closed disk `--verify` (name/shape/dtype SHA-256 + exact equality of disk-reloaded `config.json` `quantization_config` & mode-matched `input_global_scale` validation) + committed HF round-trip audit suite (`tests/test_euq_python_audit.py`).
 - Complete `.eukc` archive serialization (`model.eukc` stamped `EUQ_VERDICT_UNVERIFIED` + `exempt_bf16.safetensors` + conditional `euq_chan_scales.safetensors` when nonzero `alpha` scaling is active + reversible `tensor_map` + `codec_histogram` + `max_abs_err: null`, structurally verified with companion safetensors SHA-256/shape/dtype checks).
 
 **Next:**

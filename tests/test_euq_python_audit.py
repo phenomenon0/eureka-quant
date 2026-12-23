@@ -646,6 +646,8 @@ def test_p08_verify_negative_controls(
     assert p_sk2.returncode == 0, p_sk2.stderr
     ms2 = json.loads((out_skip_ek / "euq_manifest.json").read_text())
     assert ms2["verification"]["status"] == "SKIPPED" and ms2["verification"]["max_abs_err"] is None
+    ek_card_skip = (out_skip_ek / "README.md").read_text()
+    assert "CRC32C-verified" not in ek_card_skip and "verification skipped" in ek_card_skip
 
     # 6. .eukc verified archive: EUQ_VERDICT_UNVERIFIED, max_abs_err=None, --strict refuses, tamper fails
     out_eukc = tmp / "out_mistral_eukc"
@@ -734,18 +736,61 @@ def test_p010_provenance_ordering_and_colab(tmp: Path, mistral_dir: Path):
             rejected = True
         assert rejected, f"--append-to FAILED to reject mismatch on {tag}!"
 
-    # Cached imatrix provenance binding
-    imat_prov = {k: base_prov[k] for k in bench.IMATRIX_PROVENANCE_KEYS}
-    bench.verify_imatrix_provenance({"provenance": copy.deepcopy(imat_prov)}, imat_prov)
-    for bad_k, bad_v in (("checkpoint_fingerprint", fp_mut), ("calib_seqs", 99), ("ppl_prefix", "diff")):
+    # Standalone cached .npz imatrix provenance & payload-integrity binding
+    rms_fit_s = {"model.layers.0.self_attn.q_proj": np.ones(64, dtype=np.float32)}
+    amax_fit_s = {"model.layers.0.self_attn.q_proj": 1.25}
+    rms_eval_s = {"model.layers.0.self_attn.q_proj": np.full(64, 0.5, dtype=np.float32)}
+    imat_sha_orig = euq_graph.compute_imatrix_fingerprint(rms_fit_s, amax_fit_s, rms_eval_s)
+    imat_prov = {k: base_prov[k] for k in bench.IMATRIX_PROVENANCE_KEYS if k != "imatrix_sha256"}
+    imat_prov["imatrix_sha256"] = imat_sha_orig
+
+    # Save genuine .npz cache to disk and reload cleanly
+    cache_npz = tmp / "standalone_imatrix_cache.npz"
+    np.savez(
+        cache_npz,
+        **{
+            "fit_rms::model.layers.0.self_attn.q_proj": rms_fit_s["model.layers.0.self_attn.q_proj"],
+            "fit_amax::model.layers.0.self_attn.q_proj": np.array(amax_fit_s["model.layers.0.self_attn.q_proj"], dtype=np.float32),
+            "eval_rms::model.layers.0.self_attn.q_proj": rms_eval_s["model.layers.0.self_attn.q_proj"],
+            "__meta_json__": np.array(json.dumps({"fit": {}, "eval": {}, "provenance": imat_prov})),
+        },
+    )
+    loaded = np.load(cache_npz, allow_pickle=False)
+    l_fit = {k[len("fit_rms::"):]: loaded[k].astype(np.float32) for k in loaded.files if k.startswith("fit_rms::")}
+    l_amax = {k[len("fit_amax::"):]: float(loaded[k].item()) for k in loaded.files if k.startswith("fit_amax::")}
+    l_eval = {k[len("eval_rms::"):]: loaded[k].astype(np.float32) for k in loaded.files if k.startswith("eval_rms::")}
+    l_meta = json.loads(str(loaded["__meta_json__"].item()))
+    l_sha = euq_graph.compute_imatrix_fingerprint(l_fit, l_amax, l_eval)
+    bench.verify_imatrix_provenance(l_meta, dict(imat_prov, imatrix_sha256=l_sha))
+
+    # Negative control (a): double eval_rms::... without changing metadata -> MUST FAIL CLOSED!
+    tampered_eval = {"model.layers.0.self_attn.q_proj": l_eval["model.layers.0.self_attn.q_proj"] * 2.0}
+    tampered_sha = euq_graph.compute_imatrix_fingerprint(l_fit, l_amax, tampered_eval)
+    assert tampered_sha != imat_sha_orig
+    rej_tamper = False
+    try:
+        bench.verify_imatrix_provenance(l_meta, dict(imat_prov, imatrix_sha256=tampered_sha))
+    except SystemExit:
+        rej_tamper = True
+    assert rej_tamper, "Standalone .npz cache FAILED to reject doubled eval_rms::... payload tampering!"
+
+    # Negative controls (b, c, d) + checkpoint/calib/prefix mutations -> ALL MUST FAIL CLOSED!
+    for bad_k, bad_v in (
+        ("checkpoint_fingerprint", fp_mut),
+        ("calib_seqs", 99),
+        ("ppl_prefix", "diff"),
+        ("torch_version", "9.9.9+mutated"),
+        ("transformers_version", "99.0.0"),
+        ("exec_generated_python", True),
+    ):
         bad_exp = copy.deepcopy(imat_prov)
         bad_exp[bad_k] = bad_v
         rej = False
         try:
-            bench.verify_imatrix_provenance({"provenance": copy.deepcopy(imat_prov)}, bad_exp)
+            bench.verify_imatrix_provenance(l_meta, bad_exp)
         except SystemExit:
             rej = True
-        assert rej, f"Cached imatrix provenance FAILED to reject {bad_k}!"
+        assert rej, f"Standalone cached imatrix provenance FAILED to reject {bad_k}!"
 
     # Colab notebook JSON, AST, and content assertions
     nb = json.loads((REPO / "notebooks/euq_convert_colab.ipynb").read_text())

@@ -39,7 +39,7 @@ Three offline steps run during conversion (`329.7 s` calibration + `199.9–255.
 
 ### Verified Post-Audit Results (v2.1 Receipts)
 
-All numbers below come from post-audit v2.1 receipts using exact `256`-bound `NVFP4-4/6`, common held-out `validation.txt` global energy-ratio SQNR (`valSQNR`) + unweighted SQNR (`uSQNR`), `512`-token greedy prose with opt-in isolated Python `merge_intervals` unit tests (`6/6` on prompt 5) and strict `108 loaves` math checks, plus committed regression verification (`tests/test_euq_python_audit.py`: `0/131,072` stock NVFP4 diffs with exact folded RMSNorms and `<= 1e-3` rotated H16 tolerance on a real serialized HF `OlmoeForCausalLM` round-trip, and `0/816` padded `48x17` H16 diffs).
+All numbers below come from post-audit v2.1 receipts using exact `256`-bound `NVFP4-4/6`, common held-out `validation.txt` global energy-ratio SQNR (`valSQNR`) + unweighted SQNR (`uSQNR`), `512`-token greedy prose with isolated Python `merge_intervals` unit tests (`6/6` on prompt 5; executed automatically during the historical v2.1 Gemma/Inkling runs and now opt-in via `--exec-generated-python` on current `HEAD`) and strict `108 loaves` math checks, plus committed regression verification (`tests/test_euq_python_audit.py`: `0/131,072` stock NVFP4 diffs with exact folded RMSNorms and `<= 1e-3` rotated H16 tolerance on a real serialized HF `OlmoeForCausalLM` round-trip, and `0/816` padded `48x17` H16 diffs).
 
 #### 1. Flagship `google/gemma-4-26B-A4B-it` (`48.07 GiB` VLM / `47.00 GiB` Text Raw `BF16`)
 
