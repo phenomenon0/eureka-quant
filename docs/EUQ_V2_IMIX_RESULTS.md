@@ -9,7 +9,7 @@ Technical design, head-to-head synthetic & real-weight benchmarks, and end-to-en
 
 `EUQ v2` introduces three composable components in pure C11 (`include/euq_imix.h`, `src/euq_imix.c`,
 `include/euq_planner.h`, `src/euq_planner.c`) with **zero `.eukc v1` wire-format changes** and
-**zero GPU decode kernel slowdowns**:
+**zero decode-kernel slowdown for drop-in `.eukc v1` `iMix` packers** (Blackwell online `FWHT` `W4A4` serving latency remains unmeasured — see Section 5):
 
 1. **`EUQ-NVFP4+` (`4.50 bpw`, Blackwell `OMMA.SF` / `FP4 E2M1 + UE4M3FN` wire-compatible):**
    - Computes per-input-channel activation RMS $d_j = \sqrt{\mathbb{E}[x_j^2]}$ from calibration
@@ -18,14 +18,14 @@ Technical design, head-to-head synthetic & real-weight benchmarks, and end-to-en
      $s_j = \mathrm{clip}((d_j / \mathrm{median}(d))^\alpha, s_{\min}, s_{\max})$ in
      `euq_imix_channel_scales()` (and $d_j / \mathrm{rms}(d)$ in `euq_inkling_repack`'s opt-in
      `--imix-alpha` norm absorption) across $\alpha \in \{0.00, 0.15, 0.30, 0.50, 0.65, 0.80, 1.00\}$
-     (gated by statistical anisotropy $\mathrm{CV}(d_j^2) \ge 0.35$ so pure-Gaussian layers never
-     chase finite-sample noise), using either exact output MSE (`W4A16`) or deterministic
+     (gated by statistical anisotropy $\mathrm{CV}(d_j^2) \ge 0.35$ to suppress diagonal scaling on
+     low-anisotropy layers), using either exact output MSE (`W4A16`) or deterministic
      quantized activation probes (`W4A4`).
    - Applies Block-FWHT-64 with Rademacher signs ($\sigma_j \in \{\pm 1\}$) to disperse residual
      outliers before `FP4 E2M1` quantization.
-   - Replaces stock RTN (`s = amax / 6`) and published `NVFP4 4/6` (2-candidate `{4, 6}`) with a
-     **dense `UE4M3FN` tick search** across the exact representable `FP8 E4M3FN` scale neighborhood
-     around each 16-element micro-block's optimum.
+   - Replaces stock RTN (`s = amax / 6`) and exact published `NVFP4 4/6` (`A / 1536`, 2-candidate `{4, 6}`)
+     with a **heuristic deduplicated `UE4M3FN` tick search** around preserved `amax/6` and `amax/4`
+     anchors across neighboring representable `FP8 E4M3FN` scale ticks for each 16-element micro-block.
    - Refines rotated codes via **Weighted Hadamard Coordinate Descent (`iMix-CD`)**: inside each
      $B$-element FWHT block, Rademacher signs satisfy $\sigma_j^2 = 1$, so they cancel identically in
      the weighted output objective
@@ -49,7 +49,7 @@ Technical design, head-to-head synthetic & real-weight benchmarks, and end-to-en
    - Encodes real-silicon codec priors across targets:
      - `EUQ_HW_APPLE_METAL` (`M3U-PEAK`): avoids sub-4-bit AGX ALU cliff (`Q3H`/`Q25H` flagged
        `recommended=0`), selects all-4-bit `LM4`/`H4` (`4.25 bpw`, `sub4_layers=0`).
-     - `EUQ_HW_CUDA_AMPERE_HOPPER` (`LoopMix`): exploits 1-instruction `prmt.b32` + `dp4a` for
+     - `EUQ_HW_CUDA_AMPERE_HOPPER` (`LoopMix`): uses CUDA shifts/masks/`prmt.b32` + `dp4a` for
        mixed `LM4`/`H4`/`Q3H`/`Q25H` (`3.94 bpw`, `sub4_layers=20`).
      - `EUQ_HW_CUDA_BLACKWELL`: selects `EUQ-NVFP4+` (`4.50 bpw`) for `M >= 4` prefill/batch
        `OMMA.SF` / `tcgen05` and `EUQ-iMix-LM4` (`4.25 bpw`) for `B=1` bandwidth-bound decode.
@@ -63,55 +63,55 @@ Technical design, head-to-head synthetic & real-weight benchmarks, and end-to-en
 
 All matrices are $N=256, K=512$, calibrated on $M_{\text{cal}}=64$ samples and evaluated on a
 **strictly disjoint** held-out $M_{\text{eval}}=64$ batch (`tests/test_euq_imix.c`, GCC `-O2 -Werror`
-& Clang-21 ASan+UBSan, `55/55 PASS`).
+& Clang-21 ASan+UBSan, `61/61 PASS`, post-P0.5 exact `256`-bound `NVFP4 4/6` & post-P0.6 anchor-preserved `EUQ-NVFP4+`).
 
 ### A1: Heavy-Tailed LLM Outliers (`2%` channels at `65x–150x` + Student-t)
 
 | Method | bpw | W4A16 SQNR | W4A16 Cos | W4A16 RelErr | W4A4 SQNR | W4A4 Cos | $\alpha$ |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Stock RTN `NVFP4` | 4.50 | 20.42 dB | 0.99546 | 0.0952 | 19.57 dB | 0.99450 | 0.00 |
-| Published `NVFP4 4/6` | 4.50 | 21.19 dB | 0.99620 | 0.0872 | 20.34 dB | 0.99538 | 0.00 |
-| **`EUQ-NVFP4+`** | **4.50** | **40.01 dB** | **0.99995** | **0.0100** | **33.32 dB** | **0.99978** | 0.50 |
+| Published `NVFP4 4/6` (256-bound) | 4.50 | 21.25 dB | 0.99627 | 0.0866 | 20.40 dB | 0.99547 | 0.00 |
+| **`EUQ-NVFP4+`** | **4.50** | **40.20 dB** | **0.99995** | **0.0098** | **33.33 dB** | **0.99978** | 0.50 |
 | Plain `EUQ-LM4` | 4.25 | 21.44 dB | 0.99641 | 0.0847 | n/a (A16) | n/a | 0.00 |
-| **`EUQ-iMix-LM4`** | **4.25** | **39.69 dB** | **0.99995** | **0.0104** | n/a (A16) | n/a | 0.30 |
-| **`EUQ-iMix-Q3H`** | **3.25** | **33.54 dB** | **0.99978** | **0.0210** | n/a (A16) | n/a | 0.30 |
+| **`EUQ-iMix-LM4`** | **4.25** | **39.90 dB** | **0.99995** | **0.0101** | n/a (A16) | n/a | 0.30 |
+| **`EUQ-iMix-Q3H`** | **3.25** | **33.80 dB** | **0.99979** | **0.0204** | n/a (A16) | n/a | 0.30 |
 
 ### A2: Extreme Outliers (`1%` channels at `200x` spikes)
 
 | Method | bpw | W4A16 SQNR | W4A16 Cos | W4A16 RelErr | W4A4 SQNR | W4A4 Cos | $\alpha$ |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Stock RTN `NVFP4` | 4.50 | 20.59 dB | 0.99564 | 0.0934 | 19.84 dB | 0.99484 | 0.00 |
-| Published `NVFP4 4/6` | 4.50 | 21.31 dB | 0.99630 | 0.0860 | 20.64 dB | 0.99568 | 0.00 |
-| **`EUQ-NVFP4+`** | **4.50** | **42.39 dB** | **0.99997** | **0.0076** | **34.82 dB** | **0.99986** | 0.50 |
+| Published `NVFP4 4/6` (256-bound) | 4.50 | 21.15 dB | 0.99616 | 0.0876 | 20.57 dB | 0.99562 | 0.00 |
+| **`EUQ-NVFP4+`** | **4.50** | **42.61 dB** | **0.99997** | **0.0074** | **34.81 dB** | **0.99986** | 0.50 |
 | Plain `EUQ-LM4` | 4.25 | 21.64 dB | 0.99657 | 0.0828 | n/a (A16) | n/a | 0.00 |
-| **`EUQ-iMix-LM4`** | **4.25** | **41.74 dB** | **0.99997** | **0.0082** | n/a (A16) | n/a | 0.30 |
-| **`EUQ-iMix-Q3H`** | **3.25** | **35.56 dB** | **0.99986** | **0.0167** | n/a (A16) | n/a | 0.30 |
+| **`EUQ-iMix-LM4`** | **4.25** | **41.94 dB** | **0.99997** | **0.0080** | n/a (A16) | n/a | 0.30 |
+| **`EUQ-iMix-Q3H`** | **3.25** | **35.67 dB** | **0.99986** | **0.0165** | n/a (A16) | n/a | 0.30 |
 
 ### A3: Moderate Correlated LLM (`5%` channels at `6x–15x` + rank-8 factor correlation)
 
 | Method | bpw | W4A16 SQNR | W4A16 Cos | W4A16 RelErr | W4A4 SQNR | W4A4 Cos | $\alpha$ |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Stock RTN `NVFP4` | 4.50 | 20.53 dB | 0.99556 | 0.0941 | 17.74 dB | 0.99158 | 0.00 |
-| Published `NVFP4 4/6` | 4.50 | 21.49 dB | 0.99645 | 0.0842 | 18.24 dB | 0.99250 | 0.00 |
-| **`EUQ-NVFP4+`** | **4.50** | **28.12 dB** | **0.99923** | **0.0393** | **23.97 dB** | **0.99800** | 0.50 |
+| Published `NVFP4 4/6` (256-bound) | 4.50 | 21.29 dB | 0.99628 | 0.0862 | 18.11 dB | 0.99228 | 0.00 |
+| **`EUQ-NVFP4+`** | **4.50** | **28.18 dB** | **0.99924** | **0.0390** | **23.92 dB** | **0.99798** | 0.50 |
 | Plain `EUQ-LM4` | 4.25 | 21.35 dB | 0.99633 | 0.0856 | n/a (A16) | n/a | 0.00 |
-| **`EUQ-iMix-LM4`** | **4.25** | **27.82 dB** | **0.99917** | **0.0407** | n/a (A16) | n/a | 0.30 |
-| **`EUQ-iMix-Q3H`** | **3.25** | **21.60 dB** | **0.99654** | **0.0831** | n/a (A16) | n/a | 0.30 |
+| **`EUQ-iMix-LM4`** | **4.25** | **27.90 dB** | **0.99919** | **0.0403** | n/a (A16) | n/a | 0.30 |
+| **`EUQ-iMix-Q3H`** | **3.25** | **21.60 dB** | **0.99653** | **0.0832** | n/a (A16) | n/a | 0.30 |
 
 ### A4: Pure i.i.d. Gaussian Baseline (`0` outliers) & Multi-Layer Knapsack (`3.80 bpw` budget)
 
 | Method | bpw | W4A16 SQNR | W4A16 Cos | W4A16 RelErr | W4A4 SQNR | W4A4 Cos | $\alpha$ |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Stock RTN `NVFP4` | 4.50 | 20.48 dB | 0.99552 | 0.0946 | 17.46 dB | 0.99103 | 0.00 |
-| Published `NVFP4 4/6` | 4.50 | 21.31 dB | 0.99630 | 0.0860 | 18.17 dB | 0.99239 | 0.00 |
+| Published `NVFP4 4/6` (256-bound) | 4.50 | 21.23 dB | 0.99623 | 0.0868 | 18.19 dB | 0.99243 | 0.00 |
 | **`EUQ-NVFP4+`** | **4.50** | **21.83 dB** | **0.99672** | **0.0810** | **18.80 dB** | **0.99338** | 0.00 |
 | Plain `EUQ-LM4` | 4.25 | 21.59 dB | 0.99653 | 0.0832 | n/a (A16) | n/a | 0.00 |
 | **`EUQ-iMix-LM4`** | **4.25** | **21.70 dB** | **0.99662** | **0.0822** | n/a (A16) | n/a | 0.00 |
 | `EUQ-iMix-Q3H` | 3.25 | 15.32 dB | 0.98522 | 0.1713 | n/a (A16) | n/a | 0.00 |
 
 - **Multi-Layer Heterogeneous Knapsack (`3.80 bpw` budget -> `3.79 bpw` achieved):**
-  `35.51 dB` aggregate W4A16 SQNR vs Stock RTN `NVFP4 (4.50)` `20.33 dB` (`+15.18 dB` at `-15.8%`
-  fewer bits!), `NVFP4 4/6 (4.50)` `21.16 dB`, and Uniform `iMix-Q3H (3.25)` `32.78 dB`.
+  `35.74 dB` aggregate W4A16 SQNR vs Stock RTN `NVFP4 (4.50)` `20.33 dB` (`+15.41 dB` at `-15.8%`
+  fewer bits), `NVFP4 4/6 (4.50)` `21.15 dB`, Uniform `iMix-Q3H (3.25)` `33.01 dB`, and Uniform `iMix-LM4 (4.25)` `39.36 dB`.
 
 ---
 
@@ -152,9 +152,11 @@ We collected a real 788-token activation `imatrix` (`EIMX v1`) across 8 calibrat
 - Unembed input: $\mathrm{CV}(d^2) = 2.15$, $\max/\text{rms} = 8.9\times$.
 - MoE Down inputs (post-SiTU): $\mathrm{CV}(d^2) = 0.20\text{–}0.47$, $\max/\text{rms} = 1.8\times\text{–}3.4\times$.
 
-### End-to-End Real-Silicon Comparison (Identical `12.48 GiB`, `3.94 bpw`, Zero Kernel Change)
+### Historical v2.0 Ablation (`192`-tok, 2-Prompt Concatenated `64`-pos Probe, Identical `12.48 GiB` / `3.94 bpw`)
 
-| Model | Size (GiB) | Coherent | Tasks | Plain B=1 (tok/s) | Tree-5 (tok/s) | 64-pos Mean KL | 64-pos Top-1 | Notes |
+*Superseded by the post-audit v2.1 balanced 5-prompt `160`-position KL + `512`-token subprocess-executed `6/6` Python test + exclusive PID VRAM receipts in [`docs/PROSE_EVAL_RECEIPTS.md`](PROSE_EVAL_RECEIPTS.md); retained below strictly as the historical ablation that selected `--imix-alpha 0.0 --imix-cd 2` over raw unregularized CD and `--imix-alpha 0.50`.*
+
+| Model (Historical v2.0 Ablation) | Size (GiB) | Coherent | Tasks | Plain B=1 (tok/s) | Tree-5 (tok/s) | 64-pos Mean KL | 64-pos Top-1 | Notes |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | `SQ-20` (Baseline) | 18.02 | 5/5 | 5/5 | 96.8 | 113.2 | 0.00000 | 100.00% (64/64) | Reference |
 | `EUQ-LoopMix-QUALITY` | 12.61 | 5/5 | 5/5 | 146.0 | 154.6 | 0.33317 | 82.81% (53/64) | Uncalibrated (`3.96 bpw`) |
@@ -164,8 +166,7 @@ We collected a real 788-token activation `imatrix` (`EIMX v1`) across 8 calibrat
 | *Ablation: raw unregularized CD* | 12.48 | 5/5 | 5/5 | 144.0 | 155.4 | 0.26288 | 85.94% (55/64) | Raw $u=d^2$ (`225:1` spikes hurt Top-1) |
 | *Ablation: SmoothQuant `--imix-alpha 0.50`* | 12.48 | 5/5 | 5/5 | 144.7 | 157.8 | 0.29488 | 85.94% (55/64) | Higher cos (`0.9896`), but `FP16` router copy `rw_f16` perturbed `p99_KL` |
 
-Full verbatim 5-prompt prose outputs, task checks (`108 loaves`, `ast.parse()`), DSpark Tree-5
-parity, and 64-position logit receipts live in [`docs/PROSE_EVAL_RECEIPTS.md`](PROSE_EVAL_RECEIPTS.md).
+Current v2.1 verbatim 5-prompt `512`-token prose outputs, subprocess-executed `6/6` Python tests + strict `108 loaves` math checks on both `plain_b1` and `dspark_tree5`, balanced 5-prompt `160`-position KL/Top-1, and exclusive per-PID VRAM receipts live in [`docs/PROSE_EVAL_RECEIPTS.md`](PROSE_EVAL_RECEIPTS.md).
 
 ---
 
@@ -186,9 +187,9 @@ parity, and 64-position logit receipts live in [`docs/PROSE_EVAL_RECEIPTS.md`](P
      `--imix-alpha <F>` as an opt-in lever for full-precision `BF16`/`FP16` checkpoints.
 2. **Blackwell `W4A4` Runtime Requirement:**
    - `EUQ-NVFP4+` emits exact `FP4 E2M1 + UE4M3FN` micro-blocks compatible with Blackwell
-     `OMMA.SF` / `tcgen05`, but matching the `32.96–34.82 dB` `W4A4` SQNR in production requires a
-     1-warp online Block-FWHT-64 + SmoothQuant activation epilogue prior to `OMMA.SF` (negligible
-     in shared/register bandwidth, not yet wired into a live Blackwell `tcgen05` kernel — Track Q5).
+     `OMMA.SF` / `tcgen05`, but matching the `32.96–34.81 dB` `W4A4` SQNR in production requires an
+     input-side online `Block-FWHT-16/64` + SmoothQuant activation transform prior to `OMMA.SF`
+     (native Blackwell serving throughput unmeasured — Track Q5).
 3. **Calibration Distribution Shift & Offline Pack Cost:**
    - Over-aggressive unregularized $u_j = d_j^2$ on small calibration sets can over-allocate
      resolution to BOS/sink spike channels (`L0..L5` unweighted SQNR dropped `-2.8 dB` without ridge

@@ -49,8 +49,8 @@ All 5 LLM `.eukc` formats keep **Plane 1 = FP16 group scales** (`N * (K / G) * 2
 |---|---|---:|---|---:|---|
 | **`EUQ_FMT_H4_SWIZZLE` (`20`)** | `EUQ_CB_NONE` (`0`) | 2 | P0: 128 B warp-swizzled INT4 `qs`; P1: FP16 scales | `4.25` / `4.125` | Direct `dp4a` / `sdot` (optional `EUQ_TFLAG_PAIR_GATE_UP` 128 B stripe) |
 | **`EUQ_FMT_NF4_PRMT` (`22`)** | `LM4` (`2`), `NF4` (`1`), `FP4_E2M1` (`3`), `E3M0` (`4`) | 2 | P0: packed 4-bit codes (`N*K/2` B); P1: FP16 scales | `4.25` / `4.125` | CUDA 0-LDS 4-reg `prmt.b32`; Metal `char4` LUT or pre-normalized FP16 `kEuqLm4H` for SGMM |
-| **`EUQ_FMT_Q3H` (`21`)** | `EUQ_CB_LM3` (`5`) | 3 | P0: `q2` (2b lo, `N*K/4` B); P1: FP16 scales; P2: `q1` (1b hi, `N*K/8` B) | `3.25` / `3.125` | 1-instruction `prmt.b32` 8-level Lloyd-Max Gaussian codebook |
-| **`EUQ_FMT_Q25H` (`23`)** | `EUQ_CB_DUAL25` (`6`) | 3 | P0: `q2` (2b lo, `N*K/4` B); P1: FP16 scales; P2: `qm` (1 zone bit per weight pair, `N*K/16` B) | `2.75` / `2.625` | 1-instruction `prmt.b32` pair-shared dual-zone (`INNER` vs `OUTER` 4-level table) |
+| **`EUQ_FMT_Q3H` (`21`)** | `EUQ_CB_LM3` (`5`) | 3 | P0: `q2` (2b lo, `N*K/4` B); P1: FP16 scales; P2: `q1` (1b hi, `N*K/8` B) | `3.25` / `3.125` | CUDA shifts/masks/`prmt.b32` 8-level Lloyd-Max LUT decode + `dp4a` |
+| **`EUQ_FMT_Q25H` (`23`)** | `EUQ_CB_DUAL25` (`6`) | 3 | P0: `q2` (2b lo, `N*K/4` B); P1: FP16 scales; P2: `qm` (1 zone bit per weight pair, `N*K/16` B) | `2.75` / `2.625` | CUDA shifts/masks/`prmt.b32` pair-shared dual-zone (`INNER`/`OUTER`) LUT decode + `dp4a` |
 | **`EUQ_FMT_Q8_SPLIT` (`10`)** | `EUQ_CB_NONE` (`0`) | 2 | P0: `int8_t[N, K]`; P1: FP16 scales (also GGUF fmt `101`/`108` 16 B-aligned variant) | `8.25` / `8.125` (`8.5` at `G=32`) | Coalesced 16 B `uint4` loads (`715–751 GB/s` M3 Ultra, `1452 GB/s` B200) |
 
 **Exact Integer Codebook Tables (`src/euq_llm.c`, bit-exact across C11/CUDA/Metal/Vulkan/WGSL):**
@@ -68,9 +68,9 @@ Looped-core architectures (e.g., Inkling-2-Mini: 24 physical layers, 48 visits/t
 | Tier | Attention Trunk | Looped Core (`L6..17`, 3×) | Early Outer (`L0..5`) | Final Boundary (`L20..23`) | Target Hardware |
 |---|---|---|---|---|---|
 | **`QUALITY`** | `LM4` (core/L0/final), `H4` else | GU: `LM4`, DN: `Q3H` | GU: `LM4`, DN: `Q3H` | `LM4` | CUDA SM86–120a (high fidelity, `20.39 dB` SQNR) |
-| **`BALANCED`** | `LM4` (core/final), `H4` else | GU: `LM4`, DN: `Q3H` | GU: `Q3H`, DN: `Q25H` | `LM4` | CUDA SM86–120a sweet spot (`90.62%` top-1, `187.9 tok/s` Tree-5) |
-| **`TURBO`** | `LM4` (L0/final), `Q3H` else | `Q3H` | `Q25H` | `LM4` | CUDA max speed / tight VRAM (`10.86 GiB`, `195.3 tok/s`) |
-| **`M3U-PEAK`** | All 4-bit (`LM4` / `H4`) | All 4-bit (`LM4` / `H4`, FP16 SGMM) | All 4-bit (`LM4` / `H4`) | `LM4` | Apple Silicon AGX (eliminates sub-4b `Q3H`/`Q25H` ALU unpack drag; beats `TURBO` in BOTH speed AND quality on M3 Ultra!) |
+| **`BALANCED`** | `LM4` (core/final), `H4` else | GU: `LM4`, DN: `Q3H` | GU: `Q3H`, DN: `Q25H` | `LM4` | CUDA SM86–120a (`12.48 GiB`, v2.1 `171.1–172.9` plain / `190.5–190.9 tok/s` Tree-5, `94.38%–96.25%` 160-pos Top-1 — [`PROSE_EVAL_RECEIPTS.md`](PROSE_EVAL_RECEIPTS.md)) |
+| **`TURBO`** | `LM4` (L0/final), `Q3H` else | `Q3H` | `Q25H` | `LM4` | CUDA max speed / low VRAM (`10.86 GiB`, v2.1 `181.9–182.0` plain / `199.0–212.8 tok/s` Tree-5, `11.84 GiB` exclusive PID VRAM plain — [`PROSE_EVAL_RECEIPTS.md`](PROSE_EVAL_RECEIPTS.md)) |
+| **`M3U-PEAK`** | All 4-bit (`LM4` / `H4`) | All 4-bit (`LM4` / `H4`, FP16 SGMM) | All 4-bit (`LM4` / `H4`) | `LM4` | Apple Silicon AGX (avoids sub-4b `Q3H`/`Q25H` ALU unpack drag; beats `TURBO` in M3 Ultra synthetic cold-DRAM speed and precision — [`BENCHMARK_LEDGER.md`](BENCHMARK_LEDGER.md)) |
 
 ### 2.5 Serving Formats Certified in `QuantBit.lean`
 - **`NVFP4` (`E2M1` + `UE4M3FN` group-16 scales)**: `pack_unpack_e2m1x2`, `unpack_pack_e2m1x2`, `e2m1_{sign_symm,pos_strict_mono,nonzero_injective,bounds}`, `ue4m3_{nan_zero,zero,pos,strict_mono,mono}`.
