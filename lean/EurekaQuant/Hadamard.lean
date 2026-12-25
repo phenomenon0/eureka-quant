@@ -1,13 +1,11 @@
 /-
-  EurekaQuant Formal Proof Core — Sylvester Hadamard Orthogonality & Subgroup-Portable Factoring
-  Proves (complete machine-checked Lean 4 stdlib proofs):
-  1. Recursive Sylvester matrix H_k (2^k x 2^k) symmetry: (H k)^T = H k
-  2. Orthogonality / involution: H k * H k = (2^k) • I
-  3. Attention dot-product invariance: ⟨H_k q, H_k k⟩ = 2^k ⟨q, k⟩
-  4. Value-accumulation linearity: H_k (∑ p_t (H_k v_t)) = 2^k ∑ p_t v_t
-  5. Radix-2 butterfly stage commutativity & equivalence to H_k
-  6. General subgroup-size Kronecker factoring equivalence for ALL subgroup_size = 2^s
-     (s ∈ {3,4,5,6,7}: Intel Xe 8, Mali 16, CUDA/Metal/RDNA 32, CDNA/Adreno 64, Adreno a7xx 128)
+  EurekaQuant Formal Proof Core — Sylvester Hadamard Orthogonality & Subgroup Factoring
+  Machine-checked Lean 4 stdlib proofs for Block-FWHT-16/64/128 (`src/euq_llm.c`, `src/euq_imix.c`):
+  1. Recursive Sylvester matrix `H_k` (`2^k x 2^k`) symmetry: `(H k)^T = H k`
+  2. Orthogonality / scaled involution: `H k * H k = (2^k) • I` and `H_k (H_k v) = 2^k • v`
+  3. Dot-product invariance: `⟨H_k q, H_k v⟩ = 2^k ⟨q, v⟩`
+  4. Radix-2 butterfly stage commutativity & equivalence to `H_k`
+  5. General subgroup-size Kronecker factoring equivalence (`2^s ≤ 2^k`)
 -/
 
 namespace EurekaQuant.Hadamard
@@ -17,7 +15,7 @@ def sumRange : Nat → (Nat → Int) → Int
   | 0, _ => 0
   | n + 1, f => sumRange n f + f n
 
-theorem sumRange_congr {n : Nat} {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
+private theorem sumRange_congr {n : Nat} {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
     sumRange n f = sumRange n g := by
   induction n with
   | zero => rfl
@@ -25,12 +23,12 @@ theorem sumRange_congr {n : Nat} {f g : Nat → Int} (h : ∀ i, i < n → f i =
     simp only [sumRange]
     rw [ih (fun i hi => h i (Nat.lt_succ_of_lt hi)), h n (Nat.lt_succ_self n)]
 
-theorem sumRange_zero (n : Nat) : sumRange n (fun _ => 0) = 0 := by
+private theorem sumRange_zero (n : Nat) : sumRange n (fun _ => 0) = 0 := by
   induction n with
   | zero => rfl
   | succ n ih => simp [sumRange, ih]
 
-theorem sumRange_add_fn (n : Nat) (f g : Nat → Int) :
+private theorem sumRange_add_fn (n : Nat) (f g : Nat → Int) :
     sumRange n (fun i => f i + g i) = sumRange n f + sumRange n g := by
   induction n with
   | zero => simp [sumRange]
@@ -38,7 +36,7 @@ theorem sumRange_add_fn (n : Nat) (f g : Nat → Int) :
     simp only [sumRange, ih]
     omega
 
-theorem sumRange_neg (n : Nat) (f : Nat → Int) :
+private theorem sumRange_neg (n : Nat) (f : Nat → Int) :
     sumRange n (fun i => -(f i)) = -(sumRange n f) := by
   induction n with
   | zero => simp [sumRange]
@@ -46,21 +44,21 @@ theorem sumRange_neg (n : Nat) (f : Nat → Int) :
     simp only [sumRange, ih]
     omega
 
-theorem sumRange_mul_left (n : Nat) (c : Int) (f : Nat → Int) :
+private theorem sumRange_mul_left (n : Nat) (c : Int) (f : Nat → Int) :
     sumRange n (fun i => c * f i) = c * sumRange n f := by
   induction n with
   | zero => simp [sumRange]
   | succ n ih =>
     simp only [sumRange, ih, Int.mul_add]
 
-theorem sumRange_mul_right (n : Nat) (f : Nat → Int) (c : Int) :
+private theorem sumRange_mul_right (n : Nat) (f : Nat → Int) (c : Int) :
     sumRange n (fun i => f i * c) = sumRange n f * c := by
   induction n with
   | zero => simp [sumRange]
   | succ n ih =>
     simp only [sumRange, ih, Int.add_mul]
 
-theorem sumRange_append (a b : Nat) (f : Nat → Int) :
+private theorem sumRange_append (a b : Nat) (f : Nat → Int) :
     sumRange (a + b) f = sumRange a f + sumRange b (fun i => f (a + i)) := by
   induction b with
   | zero => simp [sumRange]
@@ -69,7 +67,7 @@ theorem sumRange_append (a b : Nat) (f : Nat → Int) :
     simp only [sumRange, ih]
     omega
 
-theorem sumRange_swap (m n : Nat) (f : Nat → Nat → Int) :
+private theorem sumRange_swap (m n : Nat) (f : Nat → Nat → Int) :
     sumRange m (fun i => sumRange n (fun j => f i j)) =
     sumRange n (fun j => sumRange m (fun i => f i j)) := by
   induction m with
@@ -78,7 +76,7 @@ theorem sumRange_swap (m n : Nat) (f : Nat → Nat → Int) :
   | succ m ih =>
     simp only [sumRange, ih, sumRange_add_fn]
 
-theorem sumRange_ite_eq (n k : Nat) (c : Int) :
+private theorem sumRange_ite_eq (n k : Nat) (c : Int) :
     sumRange n (fun i => if i = k then c else 0) = if k < n then c else 0 := by
   induction n with
   | zero => simp [sumRange]
@@ -94,7 +92,7 @@ theorem sumRange_ite_eq (n k : Nat) (c : Int) :
       · have hk' : ¬(k < n + 1) := by omega
         simp [hk, heq, hk']
 
-theorem sumRange_ite_eq_right (n k : Nat) (c : Int) :
+private theorem sumRange_ite_eq_right (n k : Nat) (c : Int) :
     sumRange n (fun i => if k = i then c else 0) = if k < n then c else 0 := by
   rw [sumRange_congr (g := fun i => if i = k then c else 0)]
   · exact sumRange_ite_eq n k c
@@ -117,10 +115,6 @@ def H : Nat → Nat → Nat → Int
       else
         -(H k (i % half) (j % half))
 
-/-- Typed `Fin (2^k) × Fin (2^k)` view of `H k`. -/
-def HMat (k : Nat) : Fin (2 ^ k) → Fin (2 ^ k) → Int :=
-  fun i j => H k i.val j.val
-
 /-- Matrix-vector product `(M * v) i` over dimension `n`. -/
 def matVec (M : Nat → Nat → Int) (n : Nat) (v : Nat → Int) : Nat → Int :=
   fun i => sumRange n (fun j => M i j * v j)
@@ -136,9 +130,6 @@ theorem hadamard_symm (k i j : Nat) : H k i j = H k j i := by
   | succ k ih =>
     simp only [H]
     by_cases hi : i < 2 ^ k <;> by_cases hj : j < 2 ^ k <;> simp [hi, hj, ih]
-
-theorem hadamard_mat_symm (k : Nat) (i j : Fin (2 ^ k)) : HMat k i j = HMat k j i :=
-  hadamard_symm k i.val j.val
 
 private theorem mod_eq_iff_eq_of_lt_half {a b h : Nat} (ha : a < h) (hb : b < h) :
     a % h = b % h ↔ a = b := by
@@ -176,7 +167,6 @@ theorem hadamard_sq (k i j : Nat) (hi : i < 2 ^ k) (hj : j < 2 ^ k) :
     have hi' : i % 2 ^ k < 2 ^ k := Nat.mod_lt i hpos
     have hj' : j % 2 ^ k < 2 ^ k := Nat.mod_lt j hpos
     rw [hpow, sumRange_append]
-    -- Left half: m < 2^k
     have hleft :
         sumRange (2 ^ k) (fun m => H (k + 1) i m * H (k + 1) m j) =
         sumRange (2 ^ k) (fun m => H k (i % 2 ^ k) m * H k m (j % 2 ^ k)) := by
@@ -184,7 +174,6 @@ theorem hadamard_sq (k i j : Nat) (hi : i < 2 ^ k) (hj : j < 2 ^ k) :
       intro m hm
       have hmmod : m % 2 ^ k = m := Nat.mod_eq_of_lt hm
       by_cases hil : i < 2 ^ k <;> simp [H, hil, hm, hmmod]
-    -- Right half: 2^k + m with m < 2^k
     have hright_mod : ∀ m, m < 2 ^ k → (2 ^ k + m) % 2 ^ k = m := fun m hm => by
       rw [Nat.add_mod_left, Nat.mod_eq_of_lt hm]
     have hih := ih (i % 2 ^ k) (j % 2 ^ k) hi' hj'
@@ -267,9 +256,7 @@ theorem hadamard_involution (k : Nat) (v : Nat → Int) (i : Nat) (hi : i < 2 ^ 
   rw [h2, sumRange_ite_eq_right]
   simp [hi]
 
-/-- Theorem 4: Attention dot-product invariance:
-    `⟨H_k q, H_k kv⟩ = 2^k ⟨q, kv⟩`.
-    For normalized `Ĥ_256 = H_8 / 16`, `⟨Ĥ_256 q, Ĥ_256 kv⟩ = (256 / 256) ⟨q, kv⟩ = ⟨q, kv⟩`. -/
+/-- Theorem 4: Dot-product invariance: `⟨H_k q, H_k v⟩ = 2^k ⟨q, v⟩`. -/
 theorem hadamard_dot_inv (k : Nat) (q kv : Nat → Int) :
     dot (2 ^ k) (matVec (H k) (2 ^ k) q) (matVec (H k) (2 ^ k) kv) =
     ((2 ^ k : Nat) : Int) * dot (2 ^ k) q kv := by
@@ -306,32 +293,6 @@ theorem hadamard_dot_inv (k : Nat) (q kv : Nat → Int) :
     rw [← Int.mul_assoc, Int.mul_comm (q i), Int.mul_assoc]
   exact hassoc
 
-/-- Theorem 5: Value-weighted sum linearity & inverse recovery:
-    `H_k (∑_{t < T} p_t · H_k v_t) = 2^k • (∑_{t < T} p_t · v_t)`.
-    Proves K8V4 attention can accumulate rotated V directly and apply `Ĥ_256` ONCE before `sigmoid(gate)`. -/
-theorem hadamard_linear_inv (k T : Nat) (ps : Nat → Int) (vs : Nat → Nat → Int)
-    (i : Nat) (hi : i < 2 ^ k) :
-    matVec (H k) (2 ^ k) (fun d => sumRange T (fun t => ps t * matVec (H k) (2 ^ k) (vs t) d)) i =
-    ((2 ^ k : Nat) : Int) * sumRange T (fun t => ps t * vs t i) := by
-  unfold matVec
-  have h1 :
-      sumRange (2 ^ k) (fun d => H k i d * sumRange T (fun t => ps t * sumRange (2 ^ k) (fun j => H k d j * vs t j))) =
-      sumRange (2 ^ k) (fun d => sumRange T (fun t => ps t * (H k i d * sumRange (2 ^ k) (fun j => H k d j * vs t j)))) := by
-    apply sumRange_congr
-    intro d _
-    rw [← sumRange_mul_left]
-    apply sumRange_congr
-    intro t _
-    rw [← Int.mul_assoc, Int.mul_comm (H k i d) (ps t), Int.mul_assoc]
-  rw [h1, sumRange_swap, ← sumRange_mul_left]
-  apply sumRange_congr
-  intro t _
-  rw [sumRange_mul_left]
-  have hinv := hadamard_involution k (vs t) i hi
-  unfold matVec at hinv
-  rw [hinv]
-  rw [← Int.mul_assoc, Int.mul_comm (ps t), Int.mul_assoc]
-
 /-! ### Radix-2 Butterfly Stages & Arbitrary Subgroup-Size Kronecker Factoring -/
 
 /-- Single radix-2 Walsh-Hadamard butterfly stage on bit `b` (`shfl_xor` stride `2^b`). -/
@@ -344,7 +305,7 @@ def applyStages : List Nat → (Nat → Int) → (Nat → Int)
   | [], x => x
   | b :: bs, x => applyStages bs (butterflyStage b x)
 
-theorem applyStages_append (bs1 bs2 : List Nat) (x : Nat → Int) :
+private theorem applyStages_append (bs1 bs2 : List Nat) (x : Nat → Int) :
     applyStages (bs1 ++ bs2) x = applyStages bs2 (applyStages bs1 x) := by
   induction bs1 generalizing x with
   | nil => rfl
@@ -370,15 +331,11 @@ private theorem testBit_xor_bit (i b c : Nat) :
     (i ^^^ (1 <<< b)).testBit c = (i.testBit c != decide (b = c)) := by
   rw [Nat.testBit_xor, testBit_one_shiftLeft]
 
-private theorem xor_bit_involutive (i b : Nat) :
-    (i ^^^ (1 <<< b)) ^^^ (1 <<< b) = i := by
-  rw [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
-
 private theorem xor_bit_comm (i b1 b2 : Nat) :
     (i ^^^ (1 <<< b1)) ^^^ (1 <<< b2) = (i ^^^ (1 <<< b2)) ^^^ (1 <<< b1) := by
   rw [Nat.xor_assoc, Nat.xor_comm (1 <<< b1) (1 <<< b2), ← Nat.xor_assoc]
 
-/-- Any two distinct butterfly stages commute identically (zero rounding/order dependence). -/
+/-- Theorem 5: Any two distinct butterfly stages commute identically. -/
 theorem butterflyStage_comm (b1 b2 : Nat) (hne : b1 ≠ b2) (x : Nat → Int) :
     butterflyStage b1 (butterflyStage b2 x) = butterflyStage b2 (butterflyStage b1 x) := by
   funext i
@@ -388,6 +345,7 @@ theorem butterflyStage_comm (b1 b2 : Nat) (hne : b1 ≠ b2) (x : Nat → Int) :
   simp only [testBit_xor_bit, h12, h21, Bool.bne_false, xor_bit_comm i b1 b2]
   cases hb1 : i.testBit b1 <;> cases hb2 : i.testBit b2 <;> simp <;> omega
 
+/-- Theorem 6: A butterfly stage commutes past any disjoint list of stages. -/
 theorem applyStages_stage_comm (b : Nat) (bs : List Nat) (h : ∀ c ∈ bs, b ≠ c) (x : Nat → Int) :
     applyStages bs (butterflyStage b x) = butterflyStage b (applyStages bs x) := by
   induction bs generalizing x with
@@ -399,7 +357,7 @@ theorem applyStages_stage_comm (b : Nat) (bs : List Nat) (h : ∀ c ∈ bs, b �
     rw [butterflyStage_comm c b (Ne.symm hbc) x]
     exact ih hcs (butterflyStage c x)
 
-/-- Disjoint stage partitions commute: `(intra-lane) ∘ (warp shfl)` = `(warp shfl) ∘ (intra-lane)`. -/
+/-- Theorem 7: Disjoint stage partitions commute (`intra-lane ∘ warp = warp ∘ intra-lane`). -/
 theorem applyStages_append_comm (bs1 bs2 : List Nat)
     (hdisj : ∀ a ∈ bs1, ∀ b ∈ bs2, a ≠ b) (x : Nat → Int) :
     applyStages (bs1 ++ bs2) x = applyStages (bs2 ++ bs1) x := by
@@ -506,7 +464,7 @@ private theorem applyStages_upper_half (k : Nat) (bs : List Nat) (hbs : ∀ b �
       rw [testBit_add_two_pow hb hu, xor_bit_add_two_pow hb hu]
     · exact hm
 
-/-- Theorem 6: Radix-2 butterfly stages `[0, 1, ..., k-1]` compute exact `H_k * x`. -/
+/-- Theorem 8: Radix-2 butterfly stages `[0, 1, ..., k-1]` compute exact `H_k * x`. -/
 theorem applyStages_range_eq_H (k : Nat) (x : Nat → Int) (i : Nat) (hi : i < 2 ^ k) :
     applyStages (List.range k) x i = matVec (H k) (2 ^ k) x i := by
   induction k generalizing x i with
@@ -625,13 +583,10 @@ private theorem range_split (a b : Nat) :
         List.map_singleton, ih, List.append_assoc]
     simp [Nat.add_comm]
 
-/-- Theorem 7: Universal Subgroup-Size Kronecker Factoring Equivalence.
-    For ANY dimension `2^k` and ANY subgroup size `2^s` (`s ≤ k`, e.g., `k=8` and `s ∈ {3,4,5,6,7}`
-    covering Intel Xe `sg=8`, Mali `sg=16`, CUDA/Metal/RDNA `sg=32`, CDNA/Adreno `sg=64`, Adreno a7xx `sg=128`):
-    - Intra-lane stages `[0..k-s-1]` followed by subgroup `shfl_xor` stages `[k-s..k-1]`
-    - Subgroup `shfl_xor` stages `[k-s..k-1]` followed by intra-lane stages `[0..k-s-1]`
-    - Subgroup `shfl_xor` stages `[0..s-1]` followed by shared-memory stages `[s..k-1]`
-    ALL produce the **BIT-IDENTICAL** output `H_k * x`! -/
+/-- Theorem 9: Universal Subgroup-Size Kronecker Factoring Equivalence.
+    For any dimension `2^k` and any subgroup size `2^s` (`s ≤ k`, covering Block-FWHT-16/64/128):
+    intra-lane then subgroup, subgroup then intra-lane, and low-subgroup then high-shared stages
+    all produce exact `H_k * x`. -/
 theorem hadamard_factor_equiv (k s : Nat) (hs : s ≤ k) (x : Nat → Int) (i : Nat) (hi : i < 2 ^ k) :
     let intraStages := List.range (k - s)
     let shflHighStages := (List.range s).map (· + (k - s))
@@ -657,12 +612,5 @@ theorem hadamard_factor_equiv (k s : Nat) (hs : s ≤ k) (x : Nat → Int) (i : 
   · rw [← applyStages_append_comm _ _ hdisj x, h1]
     exact applyStages_range_eq_H k x i hi
   · rw [h2]; exact applyStages_range_eq_H k x i hi
-
-/-- Concrete instantiation for Wave-12 `H_256` (`k = 8`) across all 5 GPU subgroup sizes (`8,16,32,64,128`). -/
-theorem hadamard_256_all_subgroups (s : Nat) (hs : 3 ≤ s ∧ s ≤ 7) (x : Nat → Int) (i : Nat) (hi : i < 256) :
-    applyStages (List.range (8 - s) ++ (List.range s).map (· + (8 - s))) x i =
-    applyStages (List.range s ++ (List.range (8 - s)).map (· + s)) x i := by
-  have h := hadamard_factor_equiv 8 s (by omega) x i hi
-  rw [h.1, h.2.2]
 
 end EurekaQuant.Hadamard
