@@ -70,6 +70,7 @@ typedef struct EuqNvfp4Opts {
   float        u_ridge;               // < 0 => default 0.05f (ridge fraction of mean u_eff); 0 => off
   float        global_scale_override; // > 0 => caller-supplied shared fusion-group global_scale
   uint64_t     orig_k;                // 0 => equals K; >0 && <K => original unpadded K for ridge/scales
+  int          n_threads;             // <= 0 => OpenMP auto; 1 => serial
 } EuqNvfp4Opts;
 
 typedef struct EuqNvfp4Matrix {
@@ -111,6 +112,7 @@ typedef struct EuqImixOpts {
   int   cd_iters;       // weighted Hadamard coordinate descent sweeps (default 3)
   int   w4a4_mode;      // 0 = W4A16/W4A8 decode (default), 1 = W4A4 sensitivity
   float u_ridge;        // < 0 => default 0.05f (ridge fraction of mean u_eff); 0 => off
+  int   n_threads;      // <= 0 => OpenMP auto; 1 => serial
 } EuqImixOpts;
 
 typedef struct EuqImixStats {

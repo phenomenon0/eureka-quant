@@ -86,18 +86,23 @@ float euq_fp4_e2m1_to_f32(uint8_t q) {
   return kFp4E2M1All[q & 15u];
 }
 
-// ---- Internal Helpers: Little-Endian, Popcount, Sylvester WHT ---------------
+// ---- Internal Helpers: Threads, Popcount, Sylvester WHT ---------------------
 
-static void imix_store_u16_le(uint8_t* p, uint16_t v) {
-  p[0] = (uint8_t)(v & 0xFFu);
-  p[1] = (uint8_t)((v >> 8) & 0xFFu);
-}
-
-static void imix_store_u32_le(uint8_t* p, uint32_t v) {
-  p[0] = (uint8_t)(v & 0xFFu);
-  p[1] = (uint8_t)((v >> 8) & 0xFFu);
-  p[2] = (uint8_t)((v >> 16) & 0xFFu);
-  p[3] = (uint8_t)((v >> 24) & 0xFFu);
+static int imix_resolve_threads(int req) {
+  int nt = req;
+  if (nt <= 0) {
+#ifdef _OPENMP
+    nt = omp_get_max_threads();
+#elif !defined(_WIN32)
+    long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    nt = (nc > 0L) ? (int)nc : 1;
+#else
+    nt = 1;
+#endif
+  }
+  if (nt < 1) nt = 1;
+  if (nt > 256) nt = 256;
+  return nt;
 }
 
 static uint32_t imix_parity_u32(uint32_t x) {
@@ -612,6 +617,8 @@ void euq_nvfp4_opts_default(EuqNvfp4Mode mode, EuqNvfp4Opts* opts) {
   opts->cd_iters              = (mode == EUQ_NVFP4_EUQ_PLUS) ? 3 : 0;
   opts->u_ridge               = 0.05f;
   opts->global_scale_override = 0.0f;
+  opts->orig_k                = 0ull;
+  opts->n_threads             = 0;
 }
 
 static uint64_t imix_prng(uint64_t* s) {
@@ -825,19 +832,24 @@ int euq_nvfp4_quantize(const float* W_f32, uint64_t N, uint64_t K,
     else alpha = nvfp4_search_alpha(W_f32, N, K, act_rms, &opts, W_mat);
   }
 
-  uint8_t* qs     = (uint8_t*)calloc((size_t)(N * (K / 2ull)), 1u);
-  uint8_t* scales = (uint8_t*)calloc((size_t)(N * (K / 16ull)), 1u);
-  float*   cscale = (float*)malloc((size_t)K * sizeof(float));
-  float*   u_vec  = (float*)malloc((size_t)K * sizeof(float));
-  float*   row_b  = (float*)malloc((size_t)K * sizeof(float));
-  if (!qs || !scales || !cscale || !u_vec || !row_b) {
-    free(qs); free(scales); free(cscale); free(u_vec); free(row_b); free(W_mat);
+  int nt_eff = (N >= 64ull) ? imix_resolve_threads(opts.n_threads) : 1;
+#ifndef _OPENMP
+  nt_eff = 1;
+#endif
+
+  uint8_t* qs       = (uint8_t*)calloc((size_t)(N * (K / 2ull)), 1u);
+  uint8_t* scales   = (uint8_t*)calloc((size_t)(N * (K / 16ull)), 1u);
+  float*   cscale   = (float*)malloc((size_t)K * sizeof(float));
+  float*   u_vec    = (float*)malloc((size_t)K * sizeof(float));
+  float*   row_pool = (float*)malloc((size_t)nt_eff * (size_t)K * sizeof(float));
+  if (!qs || !scales || !cscale || !u_vec || !row_pool) {
+    free(qs); free(scales); free(cscale); free(u_vec); free(row_pool); free(W_mat);
     return -1;
   }
 
   uint64_t k_eff = (opts.orig_k > 0ull && opts.orig_k <= K) ? opts.orig_k : K;
   if (euq_imix_channel_scales(act_rms, k_eff, alpha, opts.s_min, opts.s_max, cscale) != 0) {
-    free(qs); free(scales); free(cscale); free(u_vec); free(row_b); free(W_mat);
+    free(qs); free(scales); free(cscale); free(u_vec); free(row_pool); free(W_mat);
     return -1;
   }
   for (uint64_t k = k_eff; k < K; k++) cscale[k] = 1.0f;
@@ -866,40 +878,31 @@ int euq_nvfp4_quantize(const float* W_f32, uint64_t N, uint64_t K,
   uint32_t hblk = (opts.mode == EUQ_NVFP4_EUQ_PLUS) ? opts.hadamard_blk : 0u;
   float gs = (opts.global_scale_override > 0.0f)
                ? opts.global_scale_override
-               : nvfp4_compute_global_scale(W_f32, N, K, cscale, hblk, opts.rht_seed, (uint32_t)opts.mode, row_b);
+               : nvfp4_compute_global_scale(W_f32, N, K, cscale, hblk, opts.rht_seed, (uint32_t)opts.mode, row_pool);
 
 #ifdef _OPENMP
-  int omp_oom = 0;
-  #pragma omp parallel reduction(|:omp_oom)
+  #pragma omp parallel if (nt_eff > 1) num_threads(nt_eff)
   {
-    float* t_row_b = (float*)malloc((size_t)K * sizeof(float));
-    if (!t_row_b) {
-      omp_oom = 1;
-    } else {
-      #pragma omp for schedule(static)
-      for (int64_t ri = 0; ri < (int64_t)N; ri++) {
-        uint64_t r = (uint64_t)ri;
-        const float* wr = W_f32 + (size_t)r * (size_t)K;
-        for (uint64_t k = 0ull; k < K; k++) t_row_b[k] = wr[k] * cscale[k];
-        if (hblk > 0u) (void)euq_imix_fwht_forward(t_row_b, K, hblk, opts.rht_seed);
-        nvfp4_quant_row(t_row_b, u_ptr, W_mat, K, (uint32_t)opts.mode, hblk, gs,
-                        opts.cd_iters,
-                        qs + (size_t)r * (size_t)(K / 2ull),
-                        scales + (size_t)r * (size_t)(K / 16ull), NULL);
-      }
-      free(t_row_b);
+    int tid = omp_get_thread_num();
+    float* t_row_b = row_pool + (size_t)tid * (size_t)K;
+    #pragma omp for schedule(static)
+    for (int64_t ri = 0; ri < (int64_t)N; ri++) {
+      uint64_t r = (uint64_t)ri;
+      const float* wr = W_f32 + (size_t)r * (size_t)K;
+      for (uint64_t k = 0ull; k < K; k++) t_row_b[k] = wr[k] * cscale[k];
+      if (hblk > 0u) (void)euq_imix_fwht_forward(t_row_b, K, hblk, opts.rht_seed);
+      nvfp4_quant_row(t_row_b, u_ptr, W_mat, K, (uint32_t)opts.mode, hblk, gs,
+                      opts.cd_iters,
+                      qs + (size_t)r * (size_t)(K / 2ull),
+                      scales + (size_t)r * (size_t)(K / 16ull), NULL);
     }
-  }
-  if (omp_oom) {
-    free(qs); free(scales); free(cscale); free(u_vec); free(row_b); free(W_mat);
-    return -1;
   }
 #else
   for (uint64_t r = 0ull; r < N; r++) {
     const float* wr = W_f32 + (size_t)r * (size_t)K;
-    for (uint64_t k = 0ull; k < K; k++) row_b[k] = wr[k] * cscale[k];
-    if (hblk > 0u) (void)euq_imix_fwht_forward(row_b, K, hblk, opts.rht_seed);
-    nvfp4_quant_row(row_b, u_ptr, W_mat, K, (uint32_t)opts.mode, hblk, gs,
+    for (uint64_t k = 0ull; k < K; k++) row_pool[k] = wr[k] * cscale[k];
+    if (hblk > 0u) (void)euq_imix_fwht_forward(row_pool, K, hblk, opts.rht_seed);
+    nvfp4_quant_row(row_pool, u_ptr, W_mat, K, (uint32_t)opts.mode, hblk, gs,
                     opts.cd_iters,
                     qs + (size_t)r * (size_t)(K / 2ull),
                     scales + (size_t)r * (size_t)(K / 16ull), NULL);
@@ -907,7 +910,7 @@ int euq_nvfp4_quantize(const float* W_f32, uint64_t N, uint64_t K,
 #endif
 
   free(u_vec);
-  free(row_b);
+  free(row_pool);
   free(W_mat);
 
   out->N             = N;
@@ -1057,69 +1060,7 @@ static const int8_t* imix_get_cb16(uint32_t cb_id, float* out_norm, float* out_s
   }
 }
 
-// Exact bit-packers matching `src/euq_llm.c` 1:1
-static void imix_pack32_h4(const uint8_t* u32, uint8_t* dst16) {
-  for (int w = 0; w < 4; w++) {
-    const uint8_t* u = u32 + w * 8;
-    for (int b = 0; b < 4; b++) {
-      dst16[w * 4 + b] = (uint8_t)((u[b] & 0xFu) | ((u[b + 4] & 0xFu) << 4));
-    }
-  }
-}
-
-static void imix_pack32_nf4(const uint8_t* c32, uint8_t* dst16) {
-  for (int w = 0; w < 4; w++) {
-    const uint8_t* c = c32 + w * 8;
-    uint32_t word = 0u;
-    for (int i = 0; i < 8; i++) word |= ((uint32_t)(c[i] & 0xFu) << (4 * i));
-    imix_store_u32_le(dst16 + w * 4, word);
-  }
-}
-
-static void imix_pack64_q2(const uint8_t* lo2, uint8_t* dst16) {
-  for (int j = 0; j < 4; j++) {
-    const uint8_t* c = lo2 + j * 16;
-    uint32_t word = 0u;
-    for (int i = 0; i < 4; i++) {
-      word |= ((uint32_t)(c[i]      & 3u) << (4 * i));
-      word |= ((uint32_t)(c[4 + i]  & 3u) << (4 * i + 2));
-      word |= ((uint32_t)(c[8 + i]  & 3u) << (16 + 4 * i));
-      word |= ((uint32_t)(c[12 + i] & 3u) << (16 + 4 * i + 2));
-    }
-    imix_store_u32_le(dst16 + j * 4, word);
-  }
-}
-
-static void imix_pack64_q3h_hi(const uint8_t* idx64, uint8_t* dst8) {
-  for (int half = 0; half < 2; half++) {
-    uint32_t h = 0u;
-    for (int blk16 = 0; blk16 < 2; blk16++) {
-      const uint8_t* c = idx64 + half * 32 + blk16 * 16;
-      uint32_t h16 = 0u;
-      for (int i = 0; i < 4; i++) {
-        h16 |= ((uint32_t)((c[i]      >> 2) & 1u) << (4 * i + 2));
-        h16 |= ((uint32_t)((c[4 + i]  >> 2) & 1u) << (4 * i + 3));
-        h16 |= ((uint32_t)((c[8 + i]  >> 2) & 1u) << (4 * i + 0));
-        h16 |= ((uint32_t)((c[12 + i] >> 2) & 1u) << (4 * i + 1));
-      }
-      h |= (h16 << (16 * blk16));
-    }
-    imix_store_u32_le(dst8 + half * 4, h);
-  }
-}
-
-static void imix_pack64_q25h_qm(const uint8_t* zone32, uint8_t* dst4) {
-  uint32_t qm = 0u;
-  for (int q = 0; q < 8; q++) {
-    qm |= ((uint32_t)(zone32[2 * q]     & 1u) << q);
-    qm |= ((uint32_t)(zone32[2 * q + 1] & 1u) << (8 + q));
-  }
-  for (int q = 0; q < 8; q++) {
-    qm |= ((uint32_t)(zone32[16 + 2 * q]     & 1u) << (16 + q));
-    qm |= ((uint32_t)(zone32[16 + 2 * q + 1] & 1u) << (24 + q));
-  }
-  imix_store_u32_le(dst4, qm);
-}
+// Wire bit packing delegates to single encoder `euq_llm_emit_packed_row()` in `src/euq_llm.c`.
 
 // Dense FP16 scale search helpers for EUQ-iMix LLM groups
 static void imix_quant_group_cb16(const float* x, const float* ug, uint32_t G,
@@ -1542,6 +1483,46 @@ void euq_imix_opts_default(EuqImixOpts* opts) {
   opts->cd_iters       = 3;
   opts->w4a4_mode      = 0;
   opts->u_ridge        = 0.05f;
+  opts->n_threads      = 0;
+}
+
+typedef struct ImixRowAccum {
+  double w_sig, w_err, u_sig, u_err;
+  double w_hat2, w_dot, u_hat2, u_dot;
+} ImixRowAccum;
+
+static int imix_pack_llm_one_row(
+    uint64_t r, uint64_t K, const float* wr, const float* act_rms,
+    const float* s_vec, const float* u_ptr, const float* W_mat,
+    const EuqLlmSpec* spec, int cd_iters, int want_stats,
+    float* t_row, float* t_dq, uint8_t* t_code, uint8_t* t_zone, uint16_t* t_sc,
+    uint8_t* p0, uint8_t* p1, uint8_t* p2, ImixRowAccum* acc) {
+  for (uint64_t k = 0ull; k < K; k++) t_row[k] = wr[k] * s_vec[k];
+  if (spec->hadamard_blk > 0u) {
+    if (euq_fwht_forward(t_row, K, spec->hadamard_blk, spec->rht_seed) != 0) return -1;
+  }
+
+  imix_quant_llm_row(t_row, u_ptr, W_mat, K, spec, cd_iters, t_code, t_zone, t_sc, t_dq);
+  euq_llm_emit_packed_row(spec, r, K, t_code, t_zone, t_sc, p0, p1, p2);
+
+  if (want_stats) {
+    if (spec->hadamard_blk > 0u) (void)euq_fwht_inverse(t_dq, K, spec->hadamard_blk, spec->rht_seed);
+    for (uint64_t k = 0ull; k < K; k++) {
+      double wt = (double)wr[k];
+      double wh = (double)t_dq[k] / (double)s_vec[k];
+      double e  = wt - wh;
+      double dj = act_rms ? ((double)act_rms[k] * (double)act_rms[k]) : 1.0;
+      acc->w_sig  += dj * wt * wt;
+      acc->w_hat2 += dj * wh * wh;
+      acc->w_dot  += dj * wt * wh;
+      acc->w_err  += dj * e * e;
+      acc->u_sig  += wt * wt;
+      acc->u_hat2 += wh * wh;
+      acc->u_dot  += wt * wh;
+      acc->u_err  += e * e;
+    }
+  }
+  return 0;
 }
 
 int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
@@ -1572,23 +1553,27 @@ int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
   uint32_t G = spec->group_size;
   uint64_t ng = K / (uint64_t)G;
   int pair_gu = ((spec->flags & EUQ_TFLAG_PAIR_GATE_UP) != 0u);
+  int nt_eff = (!pair_gu && N >= 64ull) ? imix_resolve_threads(opts.n_threads) : 1;
+#ifndef _OPENMP
+  nt_eff = 1;
+#endif
 
-  float*    s_vec    = (float*)malloc((size_t)K * sizeof(float));
-  float*    u_vec    = (float*)malloc((size_t)K * sizeof(float));
-  float*    row_buf  = (float*)malloc((size_t)K * sizeof(float));
-  float*    dq_buf   = (float*)malloc((size_t)K * sizeof(float));
-  uint8_t*  code_buf = (uint8_t*)malloc((size_t)K);
-  uint8_t*  zone_buf = (uint8_t*)malloc((size_t)(K / 2ull));
-  uint16_t* sc_h16   = (uint16_t*)malloc((size_t)ng * sizeof(uint16_t));
-  if (!s_vec || !u_vec || !row_buf || !dq_buf || !code_buf || !zone_buf || !sc_h16) {
-    free(s_vec); free(u_vec); free(row_buf); free(dq_buf);
-    free(code_buf); free(zone_buf); free(sc_h16); free(W_mat);
+  float*    s_vec     = (float*)malloc((size_t)K * sizeof(float));
+  float*    u_vec     = (float*)malloc((size_t)K * sizeof(float));
+  float*    row_pool  = (float*)malloc((size_t)nt_eff * (size_t)K * sizeof(float));
+  float*    dq_pool   = (float*)malloc((size_t)nt_eff * (size_t)K * sizeof(float));
+  uint8_t*  code_pool = (uint8_t*)malloc((size_t)nt_eff * (size_t)K);
+  uint8_t*  zone_pool = (uint8_t*)malloc((size_t)nt_eff * (size_t)(K / 2ull));
+  uint16_t* sc_pool   = (uint16_t*)malloc((size_t)nt_eff * (size_t)ng * sizeof(uint16_t));
+  if (!s_vec || !u_vec || !row_pool || !dq_pool || !code_pool || !zone_pool || !sc_pool) {
+    free(s_vec); free(u_vec); free(row_pool); free(dq_pool);
+    free(code_pool); free(zone_pool); free(sc_pool); free(W_mat);
     return -1;
   }
 
   if (euq_imix_channel_scales(act_rms, K, alpha, opts.s_min, opts.s_max, s_vec) != 0) {
-    free(s_vec); free(u_vec); free(row_buf); free(dq_buf);
-    free(code_buf); free(zone_buf); free(sc_h16); free(W_mat);
+    free(s_vec); free(u_vec); free(row_pool); free(dq_pool);
+    free(code_pool); free(zone_pool); free(sc_pool); free(W_mat);
     return -1;
   }
   if (out_chan_scale) memcpy(out_chan_scale, s_vec, (size_t)K * sizeof(float));
@@ -1620,251 +1605,53 @@ int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
   double w_sig = 0.0, w_err = 0.0, u_sig = 0.0, u_err = 0.0;
   double w_hat2 = 0.0, w_dot = 0.0, u_hat2 = 0.0, u_dot = 0.0;
   int row_err = 0;
+  int want_stats = (out_stats != NULL) ? 1 : 0;
 
 #ifdef _OPENMP
-  #pragma omp parallel if (!pair_gu && N >= 64ull) \
+  #pragma omp parallel if (nt_eff > 1) num_threads(nt_eff) \
       reduction(+:w_sig, w_err, u_sig, u_err, w_hat2, w_dot, u_hat2, u_dot) \
       reduction(|:row_err)
   {
-    float*    t_row  = (float*)malloc((size_t)K * sizeof(float));
-    float*    t_dq   = (float*)malloc((size_t)K * sizeof(float));
-    uint8_t*  t_code = (uint8_t*)malloc((size_t)K);
-    uint8_t*  t_zone = (uint8_t*)malloc((size_t)(K / 2ull));
-    uint16_t* t_sc   = (uint16_t*)malloc((size_t)ng * sizeof(uint16_t));
-    int       t_err  = 0;
-    if (!t_row || !t_dq || !t_code || !t_zone || !t_sc) {
-      row_err = 1;
-      t_err = 1;
-    } else {
-      #pragma omp for schedule(static)
-      for (int64_t ri = 0; ri < (int64_t)N; ri++) {
-        if (t_err) continue;
-        uint64_t r = (uint64_t)ri;
-        const float* wr = W_f32 + (size_t)r * (size_t)K;
-        for (uint64_t k = 0ull; k < K; k++) t_row[k] = wr[k] * s_vec[k];
-        if (spec->hadamard_blk > 0u) {
-          if (euq_fwht_forward(t_row, K, spec->hadamard_blk, spec->rht_seed) != 0) {
-            row_err = 1;
-            t_err = 1;
-            continue;
-          }
-        }
-
-        imix_quant_llm_row(t_row, u_ptr, W_mat, K, spec, opts.cd_iters,
-                           t_code, t_zone, t_sc, t_dq);
-
-        if (spec->fmt == EUQ_FMT_Q8_SPLIT) {
-          int8_t* qrow = (int8_t*)(p0 + r * K);
-          for (uint64_t g = 0ull; g < ng; g++) imix_store_u16_le(p1 + (r * ng + g) * 2ull, t_sc[g]);
-          memcpy(qrow, t_code, (size_t)K);
-        } else if (spec->fmt == EUQ_FMT_H4_SWIZZLE || spec->fmt == EUQ_FMT_NF4_PRMT) {
-          for (uint64_t g = 0ull; g < ng; g++) {
-            if (pair_gu) imix_store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, t_sc[g]);
-            else         imix_store_u16_le(p1 + (r * ng + g) * 2ull, t_sc[g]);
-          }
-          if (pair_gu) {
-            uint64_t j = r >> 1, half = r & 1ull, n_st = K / 256ull;
-            for (uint64_t t = 0ull; t < n_st; t++) {
-              uint8_t* st_dst = p0 + (j * n_st + t) * 256ull + half * 128ull;
-              for (uint64_t b = 0ull; b < 8ull; b++) {
-                const uint8_t* src32 = t_code + t * 256ull + b * 32ull;
-                if (spec->fmt == EUQ_FMT_H4_SWIZZLE) imix_pack32_h4(src32, st_dst + b * 16ull);
-                else                                 imix_pack32_nf4(src32, st_dst + b * 16ull);
-              }
-            }
-          } else {
-            uint8_t* rdst = p0 + r * (K / 2ull);
-            for (uint64_t b = 0ull; b < K / 32ull; b++) {
-              if (spec->fmt == EUQ_FMT_H4_SWIZZLE) imix_pack32_h4(t_code + b * 32ull, rdst + b * 16ull);
-              else                                 imix_pack32_nf4(t_code + b * 32ull, rdst + b * 16ull);
-            }
-          }
-        } else if (spec->fmt == EUQ_FMT_Q3H) {
-          for (uint64_t g = 0ull; g < ng; g++) {
-            if (pair_gu) imix_store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, t_sc[g]);
-            else         imix_store_u16_le(p1 + (r * ng + g) * 2ull, t_sc[g]);
-          }
-          if (pair_gu) {
-            uint64_t j = r >> 1, half = r & 1ull, n_st = K / 256ull;
-            for (uint64_t t = 0ull; t < n_st; t++) {
-              uint8_t* q2_dst = p0 + (j * n_st + t) * 128ull + half * 64ull;
-              uint8_t* q1_dst = p2 + (j * n_st + t) * 64ull  + half * 32ull;
-              for (uint64_t b = 0ull; b < 4ull; b++) {
-                const uint8_t* c64 = t_code + t * 256ull + b * 64ull;
-                imix_pack64_q2(c64, q2_dst + b * 16ull);
-                imix_pack64_q3h_hi(c64, q1_dst + b * 8ull);
-              }
-            }
-          } else {
-            uint8_t* q2_row = p0 + r * (K / 4ull);
-            uint8_t* q1_row = p2 + r * (K / 8ull);
-            for (uint64_t b = 0ull; b < K / 64ull; b++) {
-              imix_pack64_q2(t_code + b * 64ull, q2_row + b * 16ull);
-              imix_pack64_q3h_hi(t_code + b * 64ull, q1_row + b * 8ull);
-            }
-          }
-        } else if (spec->fmt == EUQ_FMT_Q25H) {
-          for (uint64_t g = 0ull; g < ng; g++) {
-            if (pair_gu) imix_store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, t_sc[g]);
-            else         imix_store_u16_le(p1 + (r * ng + g) * 2ull, t_sc[g]);
-          }
-          if (pair_gu) {
-            uint64_t j = r >> 1, half = r & 1ull, n_st = K / 256ull;
-            for (uint64_t t = 0ull; t < n_st; t++) {
-              uint8_t* q2_dst = p0 + (j * n_st + t) * 128ull + half * 64ull;
-              uint8_t* qm_dst = p2 + (j * n_st + t) * 32ull  + half * 16ull;
-              for (uint64_t b = 0ull; b < 4ull; b++) {
-                imix_pack64_q2(t_code + t * 256ull + b * 64ull, q2_dst + b * 16ull);
-                imix_pack64_q25h_qm(t_zone + t * 128ull + b * 32ull, qm_dst + b * 4ull);
-              }
-            }
-          } else {
-            uint8_t* q2_row = p0 + r * (K / 4ull);
-            uint8_t* qm_row = p2 + r * (K / 16ull);
-            for (uint64_t b = 0ull; b < K / 64ull; b++) {
-              imix_pack64_q2(t_code + b * 64ull, q2_row + b * 16ull);
-              imix_pack64_q25h_qm(t_zone + b * 32ull, qm_row + b * 4ull);
-            }
-          }
-        }
-
-        if (out_stats) {
-          if (spec->hadamard_blk > 0u) (void)euq_fwht_inverse(t_dq, K, spec->hadamard_blk, spec->rht_seed);
-          for (uint64_t k = 0ull; k < K; k++) {
-            double wt = (double)wr[k];
-            double wh = (double)t_dq[k] / (double)s_vec[k];
-            double e  = wt - wh;
-            double dj = act_rms ? ((double)act_rms[k] * (double)act_rms[k]) : 1.0;
-            w_sig  += dj * wt * wt;
-            w_hat2 += dj * wh * wh;
-            w_dot  += dj * wt * wh;
-            w_err  += dj * e * e;
-            u_sig  += wt * wt;
-            u_hat2 += wh * wh;
-            u_dot  += wt * wh;
-            u_err  += e * e;
-          }
-        }
+    int tid = omp_get_thread_num();
+    float*    t_row  = row_pool  + (size_t)tid * (size_t)K;
+    float*    t_dq   = dq_pool   + (size_t)tid * (size_t)K;
+    uint8_t*  t_code = code_pool + (size_t)tid * (size_t)K;
+    uint8_t*  t_zone = zone_pool + (size_t)tid * (size_t)(K / 2ull);
+    uint16_t* t_sc   = sc_pool   + (size_t)tid * (size_t)ng;
+    ImixRowAccum loc = {0};
+    #pragma omp for schedule(static)
+    for (int64_t ri = 0; ri < (int64_t)N; ri++) {
+      uint64_t r = (uint64_t)ri;
+      if (imix_pack_llm_one_row(r, K, W_f32 + (size_t)r * (size_t)K, act_rms,
+                                s_vec, u_ptr, W_mat, spec, opts.cd_iters, want_stats,
+                                t_row, t_dq, t_code, t_zone, t_sc, p0, p1, p2, &loc) != 0) {
+        row_err = 1;
       }
     }
-    free(t_row); free(t_dq); free(t_code); free(t_zone); free(t_sc);
-  }
-  if (row_err) {
-    free(s_vec); free(u_vec); free(row_buf); free(dq_buf);
-    free(code_buf); free(zone_buf); free(sc_h16); free(W_mat);
-    return -1;
+    w_sig += loc.w_sig; w_err += loc.w_err; u_sig += loc.u_sig; u_err += loc.u_err;
+    w_hat2 += loc.w_hat2; w_dot += loc.w_dot; u_hat2 += loc.u_hat2; u_dot += loc.u_dot;
   }
 #else
-  (void)row_err;
-  for (uint64_t r = 0ull; r < N; r++) {
-    const float* wr = W_f32 + (size_t)r * (size_t)K;
-    for (uint64_t k = 0ull; k < K; k++) row_buf[k] = wr[k] * s_vec[k];
-    if (spec->hadamard_blk > 0u) {
-      if (euq_fwht_forward(row_buf, K, spec->hadamard_blk, spec->rht_seed) != 0) {
-        free(s_vec); free(u_vec); free(row_buf); free(dq_buf);
-        free(code_buf); free(zone_buf); free(sc_h16); free(W_mat);
-        return -1;
+  {
+    ImixRowAccum loc = {0};
+    for (uint64_t r = 0ull; r < N; r++) {
+      if (imix_pack_llm_one_row(r, K, W_f32 + (size_t)r * (size_t)K, act_rms,
+                                s_vec, u_ptr, W_mat, spec, opts.cd_iters, want_stats,
+                                row_pool, dq_pool, code_pool, zone_pool, sc_pool,
+                                p0, p1, p2, &loc) != 0) {
+        row_err = 1;
+        break;
       }
     }
-
-    imix_quant_llm_row(row_buf, u_ptr, W_mat, K, spec, opts.cd_iters,
-                       code_buf, zone_buf, sc_h16, dq_buf);
-
-    // Emit bit-exact split-plane bytes matching `src/euq_llm.c`
-    if (spec->fmt == EUQ_FMT_Q8_SPLIT) {
-      int8_t* qrow = (int8_t*)(p0 + r * K);
-      for (uint64_t g = 0ull; g < ng; g++) imix_store_u16_le(p1 + (r * ng + g) * 2ull, sc_h16[g]);
-      memcpy(qrow, code_buf, (size_t)K);
-    } else if (spec->fmt == EUQ_FMT_H4_SWIZZLE || spec->fmt == EUQ_FMT_NF4_PRMT) {
-      for (uint64_t g = 0ull; g < ng; g++) {
-        if (pair_gu) imix_store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, sc_h16[g]);
-        else         imix_store_u16_le(p1 + (r * ng + g) * 2ull, sc_h16[g]);
-      }
-      if (pair_gu) {
-        uint64_t j = r >> 1, half = r & 1ull, n_st = K / 256ull;
-        for (uint64_t t = 0ull; t < n_st; t++) {
-          uint8_t* st_dst = p0 + (j * n_st + t) * 256ull + half * 128ull;
-          for (uint64_t b = 0ull; b < 8ull; b++) {
-            const uint8_t* src32 = code_buf + t * 256ull + b * 32ull;
-            if (spec->fmt == EUQ_FMT_H4_SWIZZLE) imix_pack32_h4(src32, st_dst + b * 16ull);
-            else                                 imix_pack32_nf4(src32, st_dst + b * 16ull);
-          }
-        }
-      } else {
-        uint8_t* rdst = p0 + r * (K / 2ull);
-        for (uint64_t b = 0ull; b < K / 32ull; b++) {
-          if (spec->fmt == EUQ_FMT_H4_SWIZZLE) imix_pack32_h4(code_buf + b * 32ull, rdst + b * 16ull);
-          else                                 imix_pack32_nf4(code_buf + b * 32ull, rdst + b * 16ull);
-        }
-      }
-    } else if (spec->fmt == EUQ_FMT_Q3H) {
-      for (uint64_t g = 0ull; g < ng; g++) {
-        if (pair_gu) imix_store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, sc_h16[g]);
-        else         imix_store_u16_le(p1 + (r * ng + g) * 2ull, sc_h16[g]);
-      }
-      if (pair_gu) {
-        uint64_t j = r >> 1, half = r & 1ull, n_st = K / 256ull;
-        for (uint64_t t = 0ull; t < n_st; t++) {
-          uint8_t* q2_dst = p0 + (j * n_st + t) * 128ull + half * 64ull;
-          uint8_t* q1_dst = p2 + (j * n_st + t) * 64ull  + half * 32ull;
-          for (uint64_t b = 0ull; b < 4ull; b++) {
-            const uint8_t* c64 = code_buf + t * 256ull + b * 64ull;
-            imix_pack64_q2(c64, q2_dst + b * 16ull);
-            imix_pack64_q3h_hi(c64, q1_dst + b * 8ull);
-          }
-        }
-      } else {
-        uint8_t* q2_row = p0 + r * (K / 4ull);
-        uint8_t* q1_row = p2 + r * (K / 8ull);
-        for (uint64_t b = 0ull; b < K / 64ull; b++) {
-          imix_pack64_q2(code_buf + b * 64ull, q2_row + b * 16ull);
-          imix_pack64_q3h_hi(code_buf + b * 64ull, q1_row + b * 8ull);
-        }
-      }
-    } else if (spec->fmt == EUQ_FMT_Q25H) {
-      for (uint64_t g = 0ull; g < ng; g++) {
-        if (pair_gu) imix_store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, sc_h16[g]);
-        else         imix_store_u16_le(p1 + (r * ng + g) * 2ull, sc_h16[g]);
-      }
-      if (pair_gu) {
-        uint64_t j = r >> 1, half = r & 1ull, n_st = K / 256ull;
-        for (uint64_t t = 0ull; t < n_st; t++) {
-          uint8_t* q2_dst = p0 + (j * n_st + t) * 128ull + half * 64ull;
-          uint8_t* qm_dst = p2 + (j * n_st + t) * 32ull  + half * 16ull;
-          for (uint64_t b = 0ull; b < 4ull; b++) {
-            imix_pack64_q2(code_buf + t * 256ull + b * 64ull, q2_dst + b * 16ull);
-            imix_pack64_q25h_qm(zone_buf + t * 128ull + b * 32ull, qm_dst + b * 4ull);
-          }
-        }
-      } else {
-        uint8_t* q2_row = p0 + r * (K / 4ull);
-        uint8_t* qm_row = p2 + r * (K / 16ull);
-        for (uint64_t b = 0ull; b < K / 64ull; b++) {
-          imix_pack64_q2(code_buf + b * 64ull, q2_row + b * 16ull);
-          imix_pack64_q25h_qm(zone_buf + b * 32ull, qm_row + b * 4ull);
-        }
-      }
-    }
-
-    if (out_stats) {
-      if (spec->hadamard_blk > 0u) (void)euq_fwht_inverse(dq_buf, K, spec->hadamard_blk, spec->rht_seed);
-      for (uint64_t k = 0ull; k < K; k++) {
-        double wt = (double)wr[k];
-        double wh = (double)dq_buf[k] / (double)s_vec[k];
-        double e  = wt - wh;
-        double dj = act_rms ? ((double)act_rms[k] * (double)act_rms[k]) : 1.0;
-        w_sig  += dj * wt * wt;
-        w_hat2 += dj * wh * wh;
-        w_dot  += dj * wt * wh;
-        w_err  += dj * e * e;
-        u_sig  += wt * wt;
-        u_hat2 += wh * wh;
-        u_dot  += wt * wh;
-        u_err  += e * e;
-      }
-    }
+    w_sig = loc.w_sig; w_err = loc.w_err; u_sig = loc.u_sig; u_err = loc.u_err;
+    w_hat2 = loc.w_hat2; w_dot = loc.w_dot; u_hat2 = loc.u_hat2; u_dot = loc.u_dot;
   }
 #endif
+  if (row_err) {
+    free(s_vec); free(u_vec); free(row_pool); free(dq_pool);
+    free(code_pool); free(zone_pool); free(sc_pool); free(W_mat);
+    return -1;
+  }
 
   if (out_stats) {
     out_stats->chosen_alpha       = alpha;
@@ -1877,8 +1664,8 @@ int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
     out_stats->rms_rel_err        = (u_sig > 1e-30) ? sqrt(u_err / u_sig) : 0.0;
   }
 
-  free(s_vec); free(u_vec); free(row_buf); free(dq_buf);
-  free(code_buf); free(zone_buf); free(sc_h16); free(W_mat);
+  free(s_vec); free(u_vec); free(row_pool); free(dq_pool);
+  free(code_pool); free(zone_pool); free(sc_pool); free(W_mat);
   return 0;
 }
 
@@ -2131,20 +1918,7 @@ int euq_imix_fill_wht_matrix(uint32_t B, float* out_W) {
 }
 
 static int batch_resolve_threads(int req) {
-  int nt = req;
-  if (nt <= 0) {
-#ifdef _OPENMP
-    nt = omp_get_max_threads();
-#elif !defined(_WIN32)
-    long nc = sysconf(_SC_NPROCESSORS_ONLN);
-    nt = (nc > 0L) ? (int)nc : 1;
-#else
-    nt = 1;
-#endif
-  }
-  if (nt < 1) nt = 1;
-  if (nt > 256) nt = 256;
-  return nt;
+  return imix_resolve_threads(req);
 }
 
 #if !defined(_OPENMP) && !defined(_WIN32)
@@ -2421,12 +2195,15 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
     float amax_all = 0.0f;
     int   oom1 = 0;
 #ifdef _OPENMP
-    #pragma omp parallel num_threads(nt_eff) reduction(max:amax_all) reduction(|:oom1)
-    {
-      float* rb = (float*)malloc((size_t)K_pad * sizeof(float));
-      if (!rb) {
-        oom1 = 1;
-      } else {
+    int nt_p1 = (N >= 64ull) ? nt_eff : 1;
+    float* rb_pool1 = (float*)malloc((size_t)nt_p1 * (size_t)K_pad * sizeof(float));
+    if (!rb_pool1) {
+      oom1 = 1;
+    } else {
+      #pragma omp parallel if (nt_p1 > 1) num_threads(nt_p1) reduction(max:amax_all)
+      {
+        int tid = omp_get_thread_num();
+        float* rb = rb_pool1 + (size_t)tid * (size_t)K_pad;
         float loc_max = 0.0f;
         #pragma omp for schedule(static)
         for (int64_t ri = 0; ri < (int64_t)N; ri++) {
@@ -2440,8 +2217,8 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
           }
         }
         if (loc_max > amax_all) amax_all = loc_max;
-        free(rb);
       }
+      free(rb_pool1);
     }
 #elif !defined(_WIN32)
     int n_use = (nt_eff > (int)N) ? (int)N : nt_eff;
@@ -2516,55 +2293,67 @@ int euq_imix_batch_quant_dequant(const float* W_f32, uint64_t N, uint64_t K,
                      (opts.codec == EUQ_BATCH_NVFP4_46)  ? (uint32_t)EUQ_NVFP4_FOUR_OVER_SIX :
                                                            (uint32_t)EUQ_NVFP4_EUQ_PLUS;
 #ifdef _OPENMP
-  #pragma omp parallel num_threads(nt_eff) reduction(+:w_sig,w_err,u_sig,u_err) reduction(|:oom2)
   {
-    float*    rb   = (float*)malloc((size_t)K_pad * sizeof(float));
-    float*    dq   = (float*)malloc((size_t)K_pad * sizeof(float));
-    uint8_t*  cb   = (uint8_t*)malloc((size_t)K_pad);
-    uint8_t*  zb   = (uint8_t*)malloc((size_t)(K_pad / 2ull + 1ull));
-    uint16_t* sc16 = (uint16_t*)malloc((size_t)(K_pad / 16ull + 1ull) * sizeof(uint16_t));
-    uint8_t*  sc8  = (uint8_t*)malloc((size_t)(K_pad / 16ull + 1ull));
-    if (!rb || !dq || !cb || !zb || !sc16 || !sc8) {
+    int nt_p2 = (N >= 64ull) ? nt_eff : 1;
+    size_t z_stride  = (size_t)(K_pad / 2ull + 1ull);
+    size_t sc_stride = (size_t)(K_pad / 16ull + 1ull);
+    float*    rb_pool   = (float*)malloc((size_t)nt_p2 * (size_t)K_pad * sizeof(float));
+    float*    dq_pool   = (float*)malloc((size_t)nt_p2 * (size_t)K_pad * sizeof(float));
+    uint8_t*  cb_pool   = (uint8_t*)malloc((size_t)nt_p2 * (size_t)K_pad);
+    uint8_t*  zb_pool   = (uint8_t*)malloc((size_t)nt_p2 * z_stride);
+    uint16_t* sc16_pool = (uint16_t*)malloc((size_t)nt_p2 * sc_stride * sizeof(uint16_t));
+    uint8_t*  sc8_pool  = (uint8_t*)malloc((size_t)nt_p2 * sc_stride);
+    if (!rb_pool || !dq_pool || !cb_pool || !zb_pool || !sc16_pool || !sc8_pool) {
       oom2 = 1;
     } else {
-      double l_ws = 0.0, l_we = 0.0, l_us = 0.0, l_ue = 0.0;
-      #pragma omp for schedule(static)
-      for (int64_t ri = 0; ri < (int64_t)N; ri++) {
-        const float* wr = W_f32 + (size_t)ri * (size_t)K;
-        for (uint64_t k = 0ull; k < K; k++) rb[k] = wr[k] * s_pad[k];
-        for (uint64_t k = K; k < K_pad; k++) rb[k] = 0.0f;
-        if (hblk > 0u) (void)euq_imix_fwht_forward(rb, K_pad, hblk, seed);
+      #pragma omp parallel if (nt_p2 > 1) num_threads(nt_p2) reduction(+:w_sig,w_err,u_sig,u_err)
+      {
+        int tid = omp_get_thread_num();
+        float*    rb   = rb_pool   + (size_t)tid * (size_t)K_pad;
+        float*    dq   = dq_pool   + (size_t)tid * (size_t)K_pad;
+        uint8_t*  cb   = cb_pool   + (size_t)tid * (size_t)K_pad;
+        uint8_t*  zb   = zb_pool   + (size_t)tid * z_stride;
+        uint16_t* sc16 = sc16_pool + (size_t)tid * sc_stride;
+        uint8_t*  sc8  = sc8_pool  + (size_t)tid * sc_stride;
+        double l_ws = 0.0, l_we = 0.0, l_us = 0.0, l_ue = 0.0;
+        #pragma omp for schedule(static)
+        for (int64_t ri = 0; ri < (int64_t)N; ri++) {
+          const float* wr = W_f32 + (size_t)ri * (size_t)K;
+          for (uint64_t k = 0ull; k < K; k++) rb[k] = wr[k] * s_pad[k];
+          for (uint64_t k = K; k < K_pad; k++) rb[k] = 0.0f;
+          if (hblk > 0u) (void)euq_imix_fwht_forward(rb, K_pad, hblk, seed);
 
-        if (is_nv) {
-          nvfp4_quant_row(rb, u_ptr, W_mat, K_pad, nv_mode, hblk, gs, cd_it, cb, sc8, dq);
-        } else {
-          imix_quant_llm_row(rb, u_ptr, W_mat, K_pad, &llm_spec, cd_it, cb, zb, sc16, dq);
-        }
+          if (is_nv) {
+            nvfp4_quant_row(rb, u_ptr, W_mat, K_pad, nv_mode, hblk, gs, cd_it, cb, sc8, dq);
+          } else {
+            imix_quant_llm_row(rb, u_ptr, W_mat, K_pad, &llm_spec, cd_it, cb, zb, sc16, dq);
+          }
 
-        if (opts.return_rotated) {
-          memcpy(W_dq_out + (size_t)ri * (size_t)K_pad, dq, (size_t)K_pad * sizeof(float));
-        }
-        if (!opts.return_rotated || out_res) {
-          if (hblk > 0u) (void)euq_imix_fwht_inverse(dq, K_pad, hblk, seed);
-          float* dst_r = opts.return_rotated ? NULL : (W_dq_out + (size_t)ri * (size_t)K);
-          for (uint64_t k = 0ull; k < K; k++) {
-            float wh = dq[k] / s_pad[k];
-            if (dst_r) dst_r[k] = wh;
-            if (out_res) {
-              double wt = (double)wr[k];
-              double e  = wt - (double)wh;
-              double dj = act_rms ? ((double)act_rms[k] * (double)act_rms[k]) : 1.0;
-              l_ws += dj * wt * wt;
-              l_we += dj * e * e;
-              l_us += wt * wt;
-              l_ue += e * e;
+          if (opts.return_rotated) {
+            memcpy(W_dq_out + (size_t)ri * (size_t)K_pad, dq, (size_t)K_pad * sizeof(float));
+          }
+          if (!opts.return_rotated || out_res) {
+            if (hblk > 0u) (void)euq_imix_fwht_inverse(dq, K_pad, hblk, seed);
+            float* dst_r = opts.return_rotated ? NULL : (W_dq_out + (size_t)ri * (size_t)K);
+            for (uint64_t k = 0ull; k < K; k++) {
+              float wh = dq[k] / s_pad[k];
+              if (dst_r) dst_r[k] = wh;
+              if (out_res) {
+                double wt = (double)wr[k];
+                double e  = wt - (double)wh;
+                double dj = act_rms ? ((double)act_rms[k] * (double)act_rms[k]) : 1.0;
+                l_ws += dj * wt * wt;
+                l_we += dj * e * e;
+                l_us += wt * wt;
+                l_ue += e * e;
+              }
             }
           }
         }
+        w_sig += l_ws; w_err += l_we; u_sig += l_us; u_err += l_ue;
       }
-      w_sig += l_ws; w_err += l_we; u_sig += l_us; u_err += l_ue;
     }
-    free(rb); free(dq); free(cb); free(zb); free(sc16); free(sc8);
+    free(rb_pool); free(dq_pool); free(cb_pool); free(zb_pool); free(sc16_pool); free(sc8_pool);
   }
 #elif !defined(_WIN32)
   {
@@ -2824,7 +2613,11 @@ EuqLlmEukcWriter* euq_llm_eukc_begin(const char* model_name, const char* recipe_
                   recipe_name ? recipe_name : "euq-v2",
                   source_bytes);
   if (meta_json && *meta_json) {
-    euq_writer_set_meta(&w->wr, meta_json);
+    if (euq_writer_set_meta(&w->wr, meta_json) != 0) {
+      euq_writer_free(&w->wr);
+      free(w);
+      return NULL;
+    }
   }
   return w;
 }

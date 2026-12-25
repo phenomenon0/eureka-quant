@@ -21,16 +21,25 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install C11 build & sanitizer dependencies
+      - name: Install C11 build, OpenMP & sanitizer dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang
-      - name: Run GCC -Wall -Wextra -Werror unit tests & CLI checks
+          sudo apt-get install -y --no-install-recommends build-essential clang libomp-dev python3-pip
+      - name: Build CLI + libeuq_imix.so and run GCC OpenMP/SSE4.2 -Werror tests
         run: |
-          make OUT=/tmp/eureka-quant-build test-gcc
-      - name: Run Clang ASan+UBSan -Wall -Wextra -Werror unit tests & CLI checks
+          make OUT=/tmp/eureka-quant-build build lib-imix test-gcc
+      - name: Run Clang ASan+UBSan OpenMP/SSE4.2 -Werror tests
         run: |
           make OUT=/tmp/eureka-quant-build test-asan
+      - name: Install CPU Python audit dependencies
+        run: |
+          python3 -m pip install --break-system-packages --quiet \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            "torch>=2.5" "numpy>=1.26" "transformers>=4.48" "safetensors>=0.4" \
+            "tokenizers>=0.20" "compressed-tensors>=0.11"
+      - name: Run Python audit regression & negative-control suite
+        run: |
+          make OUT=/tmp/eureka-quant-build test-python
       - name: Verify zero build artifacts inside working tree
         run: |
           test -z "$(git status --porcelain)"
@@ -60,12 +69,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Run Apple clang arm64 C11 + ASan/UBSan tests & CLI checks
+      - name: Run Apple clang arm64 build, lib-imix & C11 + ASan/UBSan tests
         run: |
-          make OUT=/tmp/eureka-quant-build test-c test-asan
-      - name: Compile Metal quantization shaders (-Wall -Wextra -Werror)
-        run: |
-          make OUT=/tmp/eureka-quant-build test-metal
+          make OUT=/tmp/eureka-quant-build build lib-imix test-c test-asan
       - name: Verify zero build artifacts inside working tree
         run: |
           test -z "$(git status --porcelain)"

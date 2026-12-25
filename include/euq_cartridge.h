@@ -20,6 +20,9 @@
 #ifndef EUREKA_EUQ_CARTRIDGE_H
 #define EUREKA_EUQ_CARTRIDGE_H
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#  define _DARWIN_C_SOURCE 1
+#endif
 #if !defined(_WIN32)
 #  ifndef _POSIX_C_SOURCE
 #    define _POSIX_C_SOURCE 200809L
@@ -43,7 +46,7 @@
 
 #ifdef __ARM_FEATURE_CRC32
 #  include <arm_acle.h>
-#elif defined(__SSE4_2__) || (defined(_MSC_VER) && defined(__AVX__))
+#elif !defined(__CUDA_ARCH__) && (defined(__SSE4_2__) || (defined(_MSC_VER) && defined(__AVX__)))
 #  include <nmmintrin.h>
 #endif
 
@@ -382,7 +385,7 @@ static inline uint32_t euq_crc32c(uint32_t crc, const void *data, size_t len) {
     crc = __crc32cb(crc, *p++);
     len--;
   }
-#elif (defined(__SSE4_2__) || (defined(_MSC_VER) && defined(__AVX__))) && (defined(__x86_64__) || defined(_M_X64))
+#elif !defined(__CUDA_ARCH__) && (defined(__SSE4_2__) || (defined(_MSC_VER) && defined(__AVX__))) && (defined(__x86_64__) || defined(_M_X64))
   uint64_t crc64 = (uint64_t)crc;
   while (len >= 8u) {
     uint64_t v = 0;
@@ -396,7 +399,7 @@ static inline uint32_t euq_crc32c(uint32_t crc, const void *data, size_t len) {
     crc = _mm_crc32_u8(crc, *p++);
     len--;
   }
-#elif defined(__SSE4_2__) || (defined(_MSC_VER) && defined(__AVX__))
+#elif !defined(__CUDA_ARCH__) && (defined(__SSE4_2__) || (defined(_MSC_VER) && defined(__AVX__)))
   while (len >= 4u) {
     uint32_t v = 0;
     memcpy(&v, p, 4u);

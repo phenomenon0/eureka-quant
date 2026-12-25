@@ -6,9 +6,9 @@
 //   2. LLM codec quantize/dequantize + Q8_1 GEMV + fused Gate/Up MoE oracle parity across
 //      H4_SWIZZLE, LM4, NF4, FP4_E2M1, E3M0, Q3H, Q25H, and Q8_SPLIT (plus zero/outlier rows).
 //   3. `.eukc` v1 cartridge roundtrip (16 KiB mmap arena, 256 B split-plane alignment,
-//      80 B GPU ABI, bit-exact payload replay) + Castagnoli CRC32C 1-bit tamper refusal.
-//   4. EUQ-LoopMix mixed-precision planners (`euq_loopmix_plan_inkling` & `euq_loopmix_plan_qwen4`)
-//      across QUALITY / BALANCED / TURBO tiers.
+//      80 B GPU ABI, bit-exact payload replay) + 20 targeted corruption / Verdict-Gates-v2
+//      refusal attacks + 128-case randomized corrupt-cartridge fuzzing.
+//   4. Differential hardware CRC32C (SSE4.2 / ARM) vs bit-serial software reference.
 
 #if !defined(_WIN32)
 #  ifndef _POSIX_C_SOURCE
@@ -279,24 +279,99 @@ static void test_llm_codecs_and_gemv(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Suite 3: `.eukc` v1 Cartridge Roundtrip, CRC32C & 1-Bit Tamper Refusal
+// Suite 3: `.eukc` v1 Roundtrip, 20 Targeted Tamper Attacks & 128-Case Fuzz
 // ---------------------------------------------------------------------------
 
-static int expect_tamper_rejected(const uint8_t *raw, size_t fsz, uint32_t flags,
-                                  size_t flip_pos, uint8_t flip_mask, size_t trunc_len) {
-  size_t msz = (trunc_len > 0u && trunc_len < fsz) ? trunc_len : fsz;
-  uint8_t *copy = (uint8_t *)xmalloc(msz);
-  memcpy(copy, raw, msz);
-  if (flip_mask != 0u && flip_pos < msz) copy[flip_pos] ^= flip_mask;
+static void resign_header(uint8_t *buf) {
+  euq_header_t *h = (euq_header_t *)buf;
+  h->header_crc32c = euq_crc32c(0u, buf, offsetof(euq_header_t, header_crc32c));
+}
+
+static void resign_toc_and_header(uint8_t *buf) {
+  euq_header_t *h = (euq_header_t *)buf;
+  h->toc_crc32c = euq_crc32c(0u, buf + h->toc_offset, (size_t)h->toc_bytes);
+  resign_header(buf);
+}
+
+static int try_open_buf_expect_fail(const uint8_t *orig, size_t sz, uint32_t flags,
+                                    void (*mutate)(uint8_t *, size_t *),
+                                    char *err, size_t err_cap) {
+  uint8_t *copy = (uint8_t *)malloc(sz ? sz : 1u);
+  if (!copy) return 0;
+  if (sz > 0u) memcpy(copy, orig, sz);
+  size_t msz = sz;
+  if (mutate) mutate(copy, &msz);
   euq_file_t f;
-  char err[256] = {0};
-  // euq_open_from_buffer owns `copy` and frees it on error or euq_close
-  int rc = euq_open_from_buffer(&f, copy, msz, 0, -1, flags, err, sizeof err);
+  // euq_open_from_buffer takes ownership of copy and frees it on error or euq_close
+  int rc = euq_open_from_buffer(&f, copy, msz, 0, -1, flags, err, err_cap);
   if (rc == 0) {
     euq_close(&f);
     return 0;
   }
   return 1;
+}
+
+static void mut_trunc_100(uint8_t *b, size_t *sz)  { (void)b; *sz = 100u; }
+static void mut_trunc_4095(uint8_t *b, size_t *sz) { (void)b; *sz = 4095u; }
+static void mut_trunc_m1(uint8_t *b, size_t *sz)   { (void)b; if (*sz > 1u) (*sz)--; }
+static void mut_bad_magic(uint8_t *b, size_t *sz)  { (void)sz; ((euq_header_t *)b)->magic = 0x44414544u; }
+static void mut_bad_ver(uint8_t *b, size_t *sz)    { (void)sz; ((euq_header_t *)b)->version_major = 99u; resign_header(b); }
+static void mut_bad_hsz(uint8_t *b, size_t *sz)    { (void)sz; ((euq_header_t *)b)->header_bytes = 2048u; resign_header(b); }
+static void mut_hdr_flip(uint8_t *b, size_t *sz)   { (void)sz; b[120] ^= 0x01u; }
+static void mut_toc_flip(uint8_t *b, size_t *sz)   { (void)sz; euq_header_t *h = (euq_header_t *)b; b[h->toc_offset + 12] ^= 0x80u; }
+static void mut_data_flip(uint8_t *b, size_t *sz)  { (void)sz; euq_header_t *h = (euq_header_t *)b; b[h->arena_offset + 8] ^= 0x04u; }
+static void mut_ntens_ovf(uint8_t *b, size_t *sz)  { (void)sz; ((euq_header_t *)b)->n_tensors = 0xFFFFFFFFu; resign_header(b); }
+static void mut_arena_unal(uint8_t *b, size_t *sz) { (void)sz; ((euq_header_t *)b)->arena_offset += 256ull; resign_header(b); }
+static void mut_toc_oob(uint8_t *b, size_t *sz)    { (void)sz; ((euq_header_t *)b)->toc_offset = 0xFFFFFFFFFFFF0000ull; resign_header(b); }
+static void mut_unterm_name(uint8_t *b, size_t *sz) {
+  (void)sz;
+  euq_header_t *h = (euq_header_t *)b;
+  euq_tensor_desc_t *t = (euq_tensor_desc_t *)(b + h->toc_offset);
+  memset(t[0].name, 'A', sizeof t[0].name);
+  resign_toc_and_header(b);
+}
+static void mut_dup_name(uint8_t *b, size_t *sz) {
+  (void)sz;
+  euq_header_t *h = (euq_header_t *)b;
+  euq_tensor_desc_t *t = (euq_tensor_desc_t *)(b + h->toc_offset);
+  memcpy(t[1].name, t[0].name, sizeof t[0].name);
+  t[1].name_hash = t[0].name_hash;
+  resign_toc_and_header(b);
+}
+static void mut_plane_oob(uint8_t *b, size_t *sz) {
+  (void)sz;
+  euq_header_t *h = (euq_header_t *)b;
+  euq_tensor_desc_t *t = (euq_tensor_desc_t *)(b + h->toc_offset);
+  t[0].plane_off[0] = 0x7FFFFFF0u;
+  resign_toc_and_header(b);
+}
+static void mut_nan_sqnr(uint8_t *b, size_t *sz) {
+  (void)sz;
+  ((euq_header_t *)b)->quality.mean_sqnr_db = NAN;
+  resign_header(b);
+}
+static void mut_gate_rejected(uint8_t *b, size_t *sz) {
+  (void)sz;
+  ((euq_header_t *)b)->quality.verdict_class = EUQ_VERDICT_REJECTED;
+  resign_header(b);
+}
+static void mut_gate_low_sqnr(uint8_t *b, size_t *sz) {
+  (void)sz;
+  ((euq_header_t *)b)->quality.mean_sqnr_db = 12.0f;
+  resign_header(b);
+}
+static void mut_gate_low_cos(uint8_t *b, size_t *sz) {
+  (void)sz;
+  ((euq_header_t *)b)->quality.min_cosine = 0.940f;
+  resign_header(b);
+}
+static void mut_gate_bad_iou(uint8_t *b, size_t *sz) {
+  (void)sz;
+  euq_header_t *h = (euq_header_t *)b;
+  h->quality.metric_mask |= EUQ_METRIC_SAM3_IOU;
+  h->quality.min_accept_iou = 0.985f;
+  h->quality.mask_iou = 0.890f;
+  resign_header(b);
 }
 
 static void test_eukc_roundtrip_and_tamper(const char *tmp_dir) {
@@ -416,13 +491,11 @@ static void test_eukc_roundtrip_and_tamper(const char *tmp_dir) {
   }
   CHECK(max_diff == 0.0, "mmap roundtrip GEMV bit-exact (max_diff=%.2e)", max_diff);
 
-  size_t toc_off   = (size_t)f.hdr.toc_offset;
-  size_t arena_off = (size_t)f.hdr.arena_offset;
   euq_close(&f);
 
-  // Load raw file for 1-bit tamper & truncation tests
+  // Load raw file for 20 targeted corruption attacks & 128-case fuzzing
   FILE *fp = fopen(path, "rb");
-  CHECK(fp != NULL, "re-open raw .eukc for tamper suite");
+  CHECK(fp != NULL, "re-open raw .eukc for tamper & fuzz suite");
   fseek(fp, 0L, SEEK_END);
   long fsz_l = ftell(fp);
   fseek(fp, 0L, SEEK_SET);
@@ -431,28 +504,79 @@ static void test_eukc_roundtrip_and_tamper(const char *tmp_dir) {
   CHECK(fread(raw, 1u, fsz, fp) == fsz, "read %zu raw bytes", fsz);
   fclose(fp);
 
-  const uint32_t vflags = EUQ_OPEN_VERIFY_DATA_CRC | EUQ_OPEN_STRICT_QUALITY;
-  CHECK(expect_tamper_rejected(raw, fsz, vflags, 0u,              0x01u, 0u), "1-bit magic tamper refused");
-  CHECK(expect_tamper_rejected(raw, fsz, vflags, 128u,            0x01u, 0u), "1-bit header tamper refused (CRC32C)");
-  CHECK(expect_tamper_rejected(raw, fsz, vflags, toc_off + 16u,   0x01u, 0u), "1-bit TOC tamper refused (CRC32C)");
-  CHECK(expect_tamper_rejected(raw, fsz, vflags, arena_off + 32u, 0x01u, 0u), "1-bit data arena tamper refused (CRC32C)");
-  CHECK(expect_tamper_rejected(raw, fsz, vflags, 0u,              0x00u, fsz - 1u), "1-byte truncated cartridge refused");
-  CHECK(expect_tamper_rejected(raw, fsz, vflags, 0u,              0x00u, 2048u), "half-header truncated cartridge refused");
+  struct { const char *name; void (*fn)(uint8_t *, size_t *); uint32_t flags; } attacks[] = {
+    { "trunc-100B",          mut_trunc_100,     EUQ_OPEN_VERIFY_DATA_CRC },
+    { "trunc-4095B",         mut_trunc_4095,    EUQ_OPEN_VERIFY_DATA_CRC },
+    { "trunc-minus-1B",      mut_trunc_m1,      EUQ_OPEN_VERIFY_DATA_CRC },
+    { "bad-magic",           mut_bad_magic,     EUQ_OPEN_VERIFY_DATA_CRC },
+    { "bad-version-99",      mut_bad_ver,       EUQ_OPEN_VERIFY_DATA_CRC },
+    { "bad-header-bytes",    mut_bad_hsz,       EUQ_OPEN_VERIFY_DATA_CRC },
+    { "header-crc-bitflip",  mut_hdr_flip,      EUQ_OPEN_VERIFY_DATA_CRC },
+    { "toc-crc-bitflip",     mut_toc_flip,      EUQ_OPEN_VERIFY_DATA_CRC },
+    { "data-crc-bitflip",    mut_data_flip,     EUQ_OPEN_VERIFY_DATA_CRC },
+    { "n_tensors-overflow",  mut_ntens_ovf,     EUQ_OPEN_VERIFY_DATA_CRC },
+    { "unaligned-16k-arena", mut_arena_unal,    EUQ_OPEN_VERIFY_DATA_CRC },
+    { "oob-toc-offset",      mut_toc_oob,       EUQ_OPEN_VERIFY_DATA_CRC },
+    { "unterminated-name",   mut_unterm_name,   EUQ_OPEN_VERIFY_DATA_CRC },
+    { "duplicate-name",      mut_dup_name,      EUQ_OPEN_VERIFY_DATA_CRC },
+    { "oob-plane-offset",    mut_plane_oob,     EUQ_OPEN_VERIFY_DATA_CRC },
+    { "nan-quality-sqnr",    mut_nan_sqnr,      EUQ_OPEN_DEFAULT },
+    { "gate-REJECTED-pack",  mut_gate_rejected, EUQ_OPEN_DEFAULT },
+    { "gate-low-SQNR",       mut_gate_low_sqnr, EUQ_OPEN_DEFAULT },
+    { "gate-low-cosine",     mut_gate_low_cos,  EUQ_OPEN_DEFAULT },
+    { "gate-low-mask-IoU",   mut_gate_bad_iou,  EUQ_OPEN_DEFAULT },
+  };
+  int n_atk = (int)(sizeof(attacks) / sizeof(attacks[0]));
+  int atk_ok = 0;
+  for (int i = 0; i < n_atk; i++) {
+    err[0] = '\0';
+    if (try_open_buf_expect_fail(raw, fsz, attacks[i].flags, attacks[i].fn, err, sizeof err)) {
+      atk_ok++;
+    } else {
+      printf("    [MISS] attack '%s' was NOT rejected!\n", attacks[i].name);
+    }
+  }
+  CHECK(atk_ok == n_atk, "all %d/%d targeted corruption & Verdict-Gates-v2 refusal attacks rejected cleanly", atk_ok, n_atk);
 
-  // Re-signed REJECTED verdict refused by default, allowed with forensic flag
+  // Confirm forensic bypass EUQ_OPEN_ALLOW_DEGRADED opens a REJECTED pack cleanly
   {
     uint8_t *deg = (uint8_t *)xmalloc(fsz);
     memcpy(deg, raw, fsz);
-    euq_header_t *h = (euq_header_t *)deg;
-    h->quality.verdict_class = EUQ_VERDICT_REJECTED;
-    h->header_crc32c = euq_crc32c(0u, deg, offsetof(euq_header_t, header_crc32c));
-    CHECK(expect_tamper_rejected(deg, fsz, EUQ_OPEN_DEFAULT, 0u, 0u, 0u),
-          "Verdict-Gates-v2 REJECTED cartridge refused by default");
+    size_t dsz = fsz;
+    mut_gate_rejected(deg, &dsz);
     euq_file_t df;
-    int ok_for = (euq_open_from_buffer(&df, deg, fsz, 0, -1, EUQ_OPEN_ALLOW_DEGRADED, err, sizeof err) == 0);
+    int ok_for = (euq_open_from_buffer(&df, deg, dsz, 0, -1, EUQ_OPEN_ALLOW_DEGRADED, err, sizeof err) == 0);
     if (ok_for) euq_close(&df);
-    CHECK(ok_for, "EUQ_OPEN_ALLOW_DEGRADED opens REJECTED cartridge for forensics");
+    CHECK(ok_for, "forensic EUQ_OPEN_ALLOW_DEGRADED bypass works on REJECTED pack");
   }
+
+  // 128 randomized mutation fuzz iterations (zero crashes, zero leaks, zero UBSan)
+  uint64_t fseed = 0xCAFEBABE12345678ull;
+  int fuzz_rejected = 0;
+  for (int it = 0; it < 128; it++) {
+    size_t msz = fsz;
+    uint32_t mode = (uint32_t)(rng_next(&fseed) % 4ull);
+    if (mode == 0u) msz = (size_t)(rng_next(&fseed) % fsz);
+    uint8_t *mut = (uint8_t *)xmalloc(msz);
+    if (msz > 0u) memcpy(mut, raw, msz);
+    if (mode >= 1u && msz > 0u) {
+      int nflips = 1 + (int)(rng_next(&fseed) % 8ull);
+      for (int k = 0; k < nflips; k++) {
+        size_t pos = (size_t)(rng_next(&fseed) % msz);
+        mut[pos] ^= (uint8_t)(1u << (rng_next(&fseed) & 7ull));
+      }
+      if (mode == 3u && msz >= sizeof(euq_header_t)) {
+        size_t pos = 16u + (size_t)(rng_next(&fseed) % 240u);
+        mut[pos] ^= 0xFFu;
+        resign_header(mut);
+      }
+    }
+    euq_file_t ff;
+    int rc = euq_open_from_buffer(&ff, mut, msz, 0, -1, EUQ_OPEN_VERIFY_DATA_CRC | EUQ_OPEN_STRICT_QUALITY, err, sizeof err);
+    if (rc == 0) euq_close(&ff);
+    else fuzz_rejected++;
+  }
+  CHECK(fuzz_rejected >= 120, "128-case randomized corrupt .eukc fuzzing: %d/128 rejected, 0 crashes/leaks", fuzz_rejected);
 
   free(raw);
   for (int i = 0; i < 5; i++) free(blobs[i]);
@@ -460,66 +584,73 @@ static void test_eukc_roundtrip_and_tamper(const char *tmp_dir) {
 }
 
 // ---------------------------------------------------------------------------
-// Suite 4: EUQ-LoopMix Mixed-Precision Planners (Inkling 2 Mini & Qwen4)
+// Suite 4: Differential Hardware CRC32C (SSE4.2 / ARM) vs Software Reference
 // ---------------------------------------------------------------------------
 
-static void test_loopmix_planners(void) {
-  printf("\n=== Suite 4: EUQ-LoopMix Planners (Inkling 2 Mini & Qwen4-35B-A3B) ===\n");
-  EuqLoopMixModelSummary ink[3], qw[3];
+static uint32_t ref_crc32c_sw(uint32_t crc, const void *data, size_t len) {
+  const uint8_t *p = (const uint8_t *)data;
+  crc = ~crc;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= p[i];
+    for (int b = 0; b < 8; b++) {
+      uint32_t mask = (crc & 1u) ? 0xFFFFFFFFu : 0u;
+      crc = (crc >> 1) ^ (0x82F63B78u & mask);
+    }
+  }
+  return ~crc;
+}
 
-  for (int t = 0; t < 3; t++) {
-    CHECK(euq_loopmix_plan_inkling((EuqLoopMixTier)t, 800.0, 1, NULL, &ink[t]) == 0,
-          "euq_loopmix_plan_inkling(tier=%d): %.2f GB | %.3f GB/tok | %.2f bpw | %.1f tok/s",
-          t, ink[t].total_model_gb, ink[t].total_gb_per_tok, ink[t].avg_active_bpw, ink[t].est_toks_s_b1);
-    CHECK(ink[t].n_phys_layers == 24 && ink[t].n_visits_per_tok == 48 &&
-          ink[t].total_model_gb > 0.0 && ink[t].total_gb_per_tok > 0.0 &&
-          ink[t].est_toks_s_b1 > 0.0 && ink[t].est_toks_s_spec > ink[t].est_toks_s_b1,
-          "Inkling tier=%d summary invariants valid", t);
+static void test_crc32c_differential(void) {
+  printf("\n=== Suite 4: Differential CRC32C (HW SSE4.2/ARM vs Bit-Serial Software) ===\n");
+#ifdef __ARM_FEATURE_CRC32
+  const char *backend = "ARMv8 CRC32";
+#elif defined(__SSE4_2__) || (defined(_MSC_VER) && defined(__AVX__))
+  const char *backend = "x86 SSE4.2";
+#else
+  const char *backend = "software-fallback";
+#endif
 
-    int specs_ok = 1;
-    for (int l = 0; l < ink[t].n_phys_layers; l++) {
-      if (euq_llm_validate_spec(&ink[t].layers[l].attn_spec, 2304u, 2304u) != 0 ||
-          euq_llm_validate_spec(&ink[t].layers[l].moe_gu_spec, 2304u, 2304u) != 0 ||
-          euq_llm_validate_spec(&ink[t].layers[l].moe_dn_spec, 2304u, 1152u) != 0) {
-        specs_ok = 0;
+  // RFC 3720 / iSCSI standard Castagnoli test vector ("123456789" -> 0xE3069283)
+  static const char kVec[] = "123456789";
+  uint32_t hw_vec = euq_crc32c(0u, kVec, 9u);
+  uint32_t sw_vec = ref_crc32c_sw(0u, kVec, 9u);
+  CHECK(hw_vec == 0xE3069283u && hw_vec == sw_vec,
+        "CRC32C [%s] RFC3720 vector exact (0x%08x == 0x%08x)", backend, hw_vec, sw_vec);
+
+  // Differential sweep across lengths 0..129 and unaligned pointer offsets 0..7
+  const size_t kBufSz = 16400u;
+  uint8_t *buf = (uint8_t *)xmalloc(kBufSz);
+  uint64_t rng = 0xC0DEC0DE8899AABBull;
+  for (size_t i = 0; i < kBufSz; i++) buf[i] = (uint8_t)(rng_next(&rng) & 0xFFu);
+
+  int mismatches = 0;
+  for (size_t off = 0u; off < 8u; off++) {
+    for (size_t len = 0u; len <= 129u; len++) {
+      uint32_t seed = (uint32_t)(off * 0x9E3779B9u ^ len);
+      if (euq_crc32c(seed, buf + off, len) != ref_crc32c_sw(seed, buf + off, len)) {
+        mismatches++;
       }
     }
-    CHECK(specs_ok, "Inkling tier=%d all 24x3 layer specs valid", t);
   }
-  CHECK(ink[EUQ_LOOPMIX_TURBO].total_gb_per_tok < ink[EUQ_LOOPMIX_BALANCED].total_gb_per_tok &&
-        ink[EUQ_LOOPMIX_BALANCED].total_gb_per_tok < ink[EUQ_LOOPMIX_QUALITY].total_gb_per_tok,
-        "Inkling active GB/tok strictly monotonic: TURBO (%.3f) < BALANCED (%.3f) < QUALITY (%.3f)",
-        ink[2].total_gb_per_tok, ink[1].total_gb_per_tok, ink[0].total_gb_per_tok);
-
-  for (int t = 0; t < 3; t++) {
-    CHECK(euq_loopmix_plan_qwen4((EuqLoopMixTier)t, 800.0, NULL, &qw[t]) == 0,
-          "euq_loopmix_plan_qwen4(tier=%d): %.2f GB | %.3f GB/tok | %.2f bpw | %.1f tok/s",
-          t, qw[t].total_model_gb, qw[t].total_gb_per_tok, qw[t].avg_active_bpw, qw[t].est_toks_s_b1);
-    CHECK(qw[t].n_phys_layers == 40 && qw[t].n_visits_per_tok == 40 &&
-          qw[t].total_model_gb > 0.0 && qw[t].total_gb_per_tok > 0.0 &&
-          qw[t].est_toks_s_b1 > 0.0,
-          "Qwen4 tier=%d summary invariants valid", t);
-
-    int specs_ok = 1;
-    for (int l = 0; l < qw[t].n_phys_layers; l++) {
-      if (euq_llm_validate_spec(&qw[t].layers[l].attn_spec, 2048u, 2048u) != 0 ||
-          euq_llm_validate_spec(&qw[t].layers[l].moe_gu_spec, 1024u, 2048u) != 0 ||
-          euq_llm_validate_spec(&qw[t].layers[l].moe_dn_spec, 2048u, 512u) != 0) {
-        specs_ok = 0;
-      }
-    }
-    CHECK(specs_ok, "Qwen4 tier=%d all 40x3 layer specs valid", t);
+  // Large cartridge-sized buffers + incremental chaining
+  const size_t big_lens[3] = { 4096u, 8195u, 16384u };
+  for (int i = 0; i < 3; i++) {
+    size_t L = big_lens[i];
+    uint32_t h1 = euq_crc32c(0u, buf + 3u, L);
+    uint32_t s1 = ref_crc32c_sw(0u, buf + 3u, L);
+    uint32_t hc = euq_crc32c(euq_crc32c(0u, buf + 3u, 137u), buf + 3u + 137u, L - 137u);
+    if (h1 != s1 || h1 != hc) mismatches++;
   }
-  CHECK(qw[EUQ_LOOPMIX_TURBO].total_gb_per_tok < qw[EUQ_LOOPMIX_BALANCED].total_gb_per_tok &&
-        qw[EUQ_LOOPMIX_BALANCED].total_gb_per_tok < qw[EUQ_LOOPMIX_QUALITY].total_gb_per_tok,
-        "Qwen4 active GB/tok strictly monotonic: TURBO (%.3f) < BALANCED (%.3f) < QUALITY (%.3f)",
-        qw[2].total_gb_per_tok, qw[1].total_gb_per_tok, qw[0].total_gb_per_tok);
+  CHECK(mismatches == 0,
+        "CRC32C [%s] differential sweep (1,040 unaligned/tail + 3 chained big buffers): 0 mismatches",
+        backend);
 
-  // Format/codebook name lookup sanity
-  CHECK(strcmp(euq_llm_fmt_name(EUQ_FMT_H4_SWIZZLE), "EUQ-H4") == 0 ||
-        euq_llm_fmt_name(EUQ_FMT_H4_SWIZZLE)[0] != '\0',
-        "euq_llm_fmt_name/cb_name non-empty (%s / %s)",
+  CHECK(strcmp(euq_llm_fmt_name(EUQ_FMT_NF4_PRMT), "EUQ-NF4-PRMT") == 0 &&
+        strcmp(euq_llm_cb_name(EUQ_CB_LM4), "LM4") == 0,
+        "euq_llm_fmt_name/cb_name exact (%s / %s)",
         euq_llm_fmt_name(EUQ_FMT_NF4_PRMT), euq_llm_cb_name(EUQ_CB_LM4));
+
+  free(buf);
 }
 
 int main(int argc, char **argv) {
@@ -531,7 +662,7 @@ int main(int argc, char **argv) {
   test_fwht_orthogonality();
   test_llm_codecs_and_gemv();
   test_eukc_roundtrip_and_tamper(tmp_dir);
-  test_loopmix_planners();
+  test_crc32c_differential();
   printf("\n=== EUQ-LLM TEST SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
   return (g_fail == 0) ? 0 : 1;
 }

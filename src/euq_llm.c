@@ -742,6 +742,90 @@ static void unpack64_q25h_qm(const uint8_t* src4, uint8_t* zone32) {
   }
 }
 
+// ---- Single Shared Wire Row Encoder (bit-exact with euq_llm_dequant_matrix) -
+void euq_llm_emit_packed_row(const EuqLlmSpec* spec, uint64_t r, uint64_t K,
+                             const uint8_t* code_buf, const uint8_t* zone_buf,
+                             const uint16_t* sc_h16,
+                             uint8_t* p0, uint8_t* p1, uint8_t* p2) {
+  uint32_t G  = spec->group_size;
+  uint64_t ng = K / (uint64_t)G;
+  int pair_gu = ((spec->flags & EUQ_TFLAG_PAIR_GATE_UP) != 0u);
+
+  if (spec->fmt == EUQ_FMT_Q8_SPLIT) {
+    for (uint64_t g = 0ull; g < ng; g++) store_u16_le(p1 + (r * ng + g) * 2ull, sc_h16[g]);
+    memcpy(p0 + r * K, code_buf, (size_t)K);
+  } else if (spec->fmt == EUQ_FMT_H4_SWIZZLE || spec->fmt == EUQ_FMT_NF4_PRMT) {
+    for (uint64_t g = 0ull; g < ng; g++) {
+      if (pair_gu) store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, sc_h16[g]);
+      else         store_u16_le(p1 + (r * ng + g) * 2ull, sc_h16[g]);
+    }
+    if (pair_gu) {
+      uint64_t j = r >> 1, half = r & 1ull, n_st = K / 256ull;
+      for (uint64_t t = 0ull; t < n_st; t++) {
+        uint8_t* st_dst = p0 + (j * n_st + t) * 256ull + half * 128ull;
+        for (uint64_t b = 0ull; b < 8ull; b++) {
+          const uint8_t* src32 = code_buf + t * 256ull + b * 32ull;
+          if (spec->fmt == EUQ_FMT_H4_SWIZZLE) pack32_h4(src32, st_dst + b * 16ull);
+          else                                 pack32_nf4(src32, st_dst + b * 16ull);
+        }
+      }
+    } else {
+      uint8_t* rdst = p0 + r * (K / 2ull);
+      for (uint64_t b = 0ull; b < K / 32ull; b++) {
+        if (spec->fmt == EUQ_FMT_H4_SWIZZLE) pack32_h4(code_buf + b * 32ull, rdst + b * 16ull);
+        else                                 pack32_nf4(code_buf + b * 32ull, rdst + b * 16ull);
+      }
+    }
+  } else if (spec->fmt == EUQ_FMT_Q3H) {
+    for (uint64_t g = 0ull; g < ng; g++) {
+      if (pair_gu) store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, sc_h16[g]);
+      else         store_u16_le(p1 + (r * ng + g) * 2ull, sc_h16[g]);
+    }
+    if (pair_gu) {
+      uint64_t j = r >> 1, half = r & 1ull, n_st = K / 256ull;
+      for (uint64_t t = 0ull; t < n_st; t++) {
+        uint8_t* q2_dst = p0 + (j * n_st + t) * 128ull + half * 64ull;
+        uint8_t* q1_dst = p2 + (j * n_st + t) * 64ull  + half * 32ull;
+        for (uint64_t b = 0ull; b < 4ull; b++) {
+          const uint8_t* c64 = code_buf + t * 256ull + b * 64ull;
+          pack64_q2_plane(c64, q2_dst + b * 16ull);
+          pack64_q3h_hi(c64,   q1_dst + b * 8ull);
+        }
+      }
+    } else {
+      uint8_t* q2_row = p0 + r * (K / 4ull);
+      uint8_t* q1_row = p2 + r * (K / 8ull);
+      for (uint64_t b = 0ull; b < K / 64ull; b++) {
+        pack64_q2_plane(code_buf + b * 64ull, q2_row + b * 16ull);
+        pack64_q3h_hi(code_buf + b * 64ull,   q1_row + b * 8ull);
+      }
+    }
+  } else if (spec->fmt == EUQ_FMT_Q25H) {
+    for (uint64_t g = 0ull; g < ng; g++) {
+      if (pair_gu) store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, sc_h16[g]);
+      else         store_u16_le(p1 + (r * ng + g) * 2ull, sc_h16[g]);
+    }
+    if (pair_gu) {
+      uint64_t j = r >> 1, half = r & 1ull, n_st = K / 256ull;
+      for (uint64_t t = 0ull; t < n_st; t++) {
+        uint8_t* q2_dst = p0 + (j * n_st + t) * 128ull + half * 64ull;
+        uint8_t* qm_dst = p2 + (j * n_st + t) * 32ull  + half * 16ull;
+        for (uint64_t b = 0ull; b < 4ull; b++) {
+          pack64_q2_plane(code_buf + t * 256ull + b * 64ull, q2_dst + b * 16ull);
+          pack64_q25h_qm(zone_buf + t * 128ull + b * 32ull,  qm_dst + b * 4ull);
+        }
+      }
+    } else {
+      uint8_t* q2_row = p0 + r * (K / 4ull);
+      uint8_t* qm_row = p2 + r * (K / 16ull);
+      for (uint64_t b = 0ull; b < K / 64ull; b++) {
+        pack64_q2_plane(code_buf + b * 64ull, q2_row + b * 16ull);
+        pack64_q25h_qm(zone_buf + b * 32ull,  qm_row + b * 4ull);
+      }
+    }
+  }
+}
+
 // ---- Matrix Packer (FP32 [N, K] -> Split-Plane EUQ Buffer) ------------------
 int euq_llm_pack_matrix(const float* W_f32, uint64_t N, uint64_t K,
                         const EuqLlmSpec* spec, uint8_t* dst, size_t dst_cap) {
@@ -750,32 +834,33 @@ int euq_llm_pack_matrix(const float* W_f32, uint64_t N, uint64_t K,
   if ((uint64_t)dst_cap < L.total_bytes) return -1;
   memset(dst, 0, (size_t)L.total_bytes);
 
-  float*   row_buf = (float*)malloc((size_t)K * sizeof(float));
-  uint8_t* code_buf = (uint8_t*)malloc((size_t)K);
-  uint8_t* zone_buf = (uint8_t*)malloc((size_t)(K / 2ull));
-  if (!row_buf || !code_buf || !zone_buf) {
-    free(row_buf); free(code_buf); free(zone_buf);
+  uint32_t G  = spec->group_size;
+  uint64_t ng = K / (uint64_t)G;
+
+  float*    row_buf  = (float*)malloc((size_t)K * sizeof(float));
+  uint8_t*  code_buf = (uint8_t*)malloc((size_t)K);
+  uint8_t*  zone_buf = (uint8_t*)malloc((size_t)(K / 2ull));
+  uint16_t* sc_h16   = (uint16_t*)malloc((size_t)ng * sizeof(uint16_t));
+  if (!row_buf || !code_buf || !zone_buf || !sc_h16) {
+    free(row_buf); free(code_buf); free(zone_buf); free(sc_h16);
     return -1;
   }
 
   uint8_t* p0 = dst + L.plane_off[0];
   uint8_t* p1 = dst + L.plane_off[1];
   uint8_t* p2 = (L.n_planes == 3u) ? (dst + L.plane_off[2]) : NULL;
-  uint32_t G  = spec->group_size;
-  uint64_t ng = K / (uint64_t)G;
-  int pair_gu = ((spec->flags & EUQ_TFLAG_PAIR_GATE_UP) != 0u);
 
   for (uint64_t r = 0ull; r < N; r++) {
     memcpy(row_buf, W_f32 + (size_t)r * (size_t)K, (size_t)K * sizeof(float));
     if (spec->hadamard_blk != 0u) {
       if (euq_fwht_forward(row_buf, K, spec->hadamard_blk, spec->rht_seed) != 0) {
-        free(row_buf); free(code_buf); free(zone_buf);
+        free(row_buf); free(code_buf); free(zone_buf); free(sc_h16);
         return -1;
       }
     }
 
     if (spec->fmt == EUQ_FMT_Q8_SPLIT) {
-      int8_t* qrow = (int8_t*)(p0 + r * K);
+      int8_t* qrow = (int8_t*)code_buf;
       for (uint64_t g = 0ull; g < ng; g++) {
         const float* xg = row_buf + g * (uint64_t)G;
         float amax = 0.0f;
@@ -786,7 +871,7 @@ int euq_llm_pack_matrix(const float* W_f32, uint64_t N, uint64_t K,
         uint16_t h16 = euq_f32_to_f16(amax / 127.0f);
         float sc = euq_f16_to_f32(h16);
         float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-        store_u16_le(p1 + (r * ng + g) * 2ull, h16);
+        sc_h16[g] = h16;
         for (uint32_t i = 0u; i < G; i++) {
           long q = lrintf(xg[i] * inv);
           if (q < -127L) q = -127L;
@@ -794,115 +879,33 @@ int euq_llm_pack_matrix(const float* W_f32, uint64_t N, uint64_t K,
           qrow[g * (uint64_t)G + i] = (int8_t)q;
         }
       }
-    } else if (spec->fmt == EUQ_FMT_H4_SWIZZLE || spec->fmt == EUQ_FMT_NF4_PRMT) {
+    } else if (spec->fmt == EUQ_FMT_H4_SWIZZLE) {
       for (uint64_t g = 0ull; g < ng; g++) {
-        uint16_t h16 = 0u;
-        if (spec->fmt == EUQ_FMT_H4_SWIZZLE) {
-          quant_group_h4(row_buf + g * (uint64_t)G, G, code_buf + g * (uint64_t)G, &h16);
-        } else {
-          quant_group_cb16(row_buf + g * (uint64_t)G, G, spec->codebook_id,
-                           code_buf + g * (uint64_t)G, &h16);
-        }
-        if (pair_gu) {
-          uint64_t j    = r >> 1;
-          uint64_t half = r & 1ull;
-          store_u16_le(p1 + (j * ng + g) * 4ull + half * 2ull, h16);
-        } else {
-          store_u16_le(p1 + (r * ng + g) * 2ull, h16);
-        }
+        quant_group_h4(row_buf + g * (uint64_t)G, G, code_buf + g * (uint64_t)G, &sc_h16[g]);
       }
-      if (pair_gu) {
-        // Gate(2j) + Up(2j+1) interleaved 128B stripes (256 weights = 128B per half)
-        uint64_t j    = r >> 1;
-        uint64_t half = r & 1ull;
-        uint64_t n_st = K / 256ull;
-        for (uint64_t t = 0ull; t < n_st; t++) {
-          uint8_t* st_dst = p0 + (j * n_st + t) * 256ull + half * 128ull;
-          for (uint64_t b = 0ull; b < 8ull; b++) {
-            const uint8_t* src32 = code_buf + t * 256ull + b * 32ull;
-            if (spec->fmt == EUQ_FMT_H4_SWIZZLE) pack32_h4(src32, st_dst + b * 16ull);
-            else                                 pack32_nf4(src32, st_dst + b * 16ull);
-          }
-        }
-      } else {
-        uint8_t* rdst = p0 + r * (K / 2ull);
-        for (uint64_t b = 0ull; b < K / 32ull; b++) {
-          if (spec->fmt == EUQ_FMT_H4_SWIZZLE) pack32_h4(code_buf + b * 32ull, rdst + b * 16ull);
-          else                                 pack32_nf4(code_buf + b * 32ull, rdst + b * 16ull);
-        }
+    } else if (spec->fmt == EUQ_FMT_NF4_PRMT) {
+      for (uint64_t g = 0ull; g < ng; g++) {
+        quant_group_cb16(row_buf + g * (uint64_t)G, G, spec->codebook_id,
+                         code_buf + g * (uint64_t)G, &sc_h16[g]);
       }
     } else if (spec->fmt == EUQ_FMT_Q3H) {
       for (uint64_t g = 0ull; g < ng; g++) {
-        uint16_t h16 = 0u;
-        quant_group_q3h(row_buf + g * (uint64_t)G, G, code_buf + g * (uint64_t)G, &h16);
-        if (pair_gu) {
-          uint64_t j = r >> 1, half = r & 1ull;
-          store_u16_le(p1 + (j * ng + g) * 4ull + half * 2ull, h16);
-        } else {
-          store_u16_le(p1 + (r * ng + g) * 2ull, h16);
-        }
-      }
-      uint64_t n64 = K / 64ull;
-      if (pair_gu) {
-        // Interleave 64B (256-wt q2) and 32B (256-wt q1) per stripe t for Gate+Up
-        uint64_t j = r >> 1, half = r & 1ull;
-        uint64_t n_st = K / 256ull;
-        for (uint64_t t = 0ull; t < n_st; t++) {
-          uint8_t* q2_dst = p0 + (j * n_st + t) * 128ull + half * 64ull;
-          uint8_t* q1_dst = p2 + (j * n_st + t) * 64ull  + half * 32ull;
-          for (uint64_t b = 0ull; b < 4ull; b++) {
-            const uint8_t* c64 = code_buf + t * 256ull + b * 64ull;
-            pack64_q2_plane(c64, q2_dst + b * 16ull);
-            pack64_q3h_hi(c64,   q1_dst + b * 8ull);
-          }
-        }
-      } else {
-        uint8_t* q2_row = p0 + r * (K / 4ull);
-        uint8_t* q1_row = p2 + r * (K / 8ull);
-        for (uint64_t b = 0ull; b < n64; b++) {
-          pack64_q2_plane(code_buf + b * 64ull, q2_row + b * 16ull);
-          pack64_q3h_hi(code_buf + b * 64ull,   q1_row + b * 8ull);
-        }
+        quant_group_q3h(row_buf + g * (uint64_t)G, G, code_buf + g * (uint64_t)G, &sc_h16[g]);
       }
     } else if (spec->fmt == EUQ_FMT_Q25H) {
       for (uint64_t g = 0ull; g < ng; g++) {
-        uint16_t h16 = 0u;
         quant_group_q25h(row_buf + g * (uint64_t)G, G,
                          code_buf + g * (uint64_t)G,
-                         zone_buf + g * (uint64_t)(G / 2u), &h16);
-        if (pair_gu) {
-          uint64_t j = r >> 1, half = r & 1ull;
-          store_u16_le(p1 + (j * ng + g) * 4ull + half * 2ull, h16);
-        } else {
-          store_u16_le(p1 + (r * ng + g) * 2ull, h16);
-        }
-      }
-      uint64_t n64 = K / 64ull;
-      if (pair_gu) {
-        uint64_t j = r >> 1, half = r & 1ull;
-        uint64_t n_st = K / 256ull;
-        for (uint64_t t = 0ull; t < n_st; t++) {
-          uint8_t* q2_dst = p0 + (j * n_st + t) * 128ull + half * 64ull;
-          uint8_t* qm_dst = p2 + (j * n_st + t) * 32ull  + half * 16ull;
-          for (uint64_t b = 0ull; b < 4ull; b++) {
-            pack64_q2_plane(code_buf + t * 256ull + b * 64ull, q2_dst + b * 16ull);
-            pack64_q25h_qm(zone_buf + t * 128ull + b * 32ull,  qm_dst + b * 4ull);
-          }
-        }
-      } else {
-        uint8_t* q2_row = p0 + r * (K / 4ull);
-        uint8_t* qm_row = p2 + r * (K / 16ull);
-        for (uint64_t b = 0ull; b < n64; b++) {
-          pack64_q2_plane(code_buf + b * 64ull, q2_row + b * 16ull);
-          pack64_q25h_qm(zone_buf + b * 32ull,  qm_row + b * 4ull);
-        }
+                         zone_buf + g * (uint64_t)(G / 2u), &sc_h16[g]);
       }
     }
+    euq_llm_emit_packed_row(spec, r, K, code_buf, zone_buf, sc_h16, p0, p1, p2);
   }
 
   free(row_buf);
   free(code_buf);
   free(zone_buf);
+  free(sc_h16);
   return 0;
 }
 
@@ -1303,377 +1306,6 @@ void euq_llm_eval_array(const float* ref, const float* approx, size_t n,
   out->rms_rel_err = (ref_ss > 1e-30) ? sqrt(err_ss / ref_ss) : 0.0;
   out->max_abs_err = max_abs;
   out->max_rel_err = max_abs / (ref_rms + 1e-12);
-}
-
-static int cmp_double_asc(const void* a, const void* b) {
-  double da = *(const double*)a;
-  double db = *(const double*)b;
-  return (da < db) ? -1 : ((da > db) ? 1 : 0);
-}
-
-int euq_llm_eval_logits(const float* ref_logits, const float* approx_logits,
-                        uint32_t n_pos, uint32_t V, float softcap,
-                        EuqLlmLogitQuality* out) {
-  if (!ref_logits || !approx_logits || !out || n_pos == 0u || V == 0u) return -1;
-  memset(out, 0, sizeof *out);
-  out->n_positions     = n_pos;
-  out->min_flip_margin = -1.0;
-
-  double* kls = (double*)malloc((size_t)n_pos * sizeof(double));
-  if (!kls) return -1;
-
-  double ref_ss = 0.0, app_ss = 0.0, dot = 0.0, err_ss = 0.0;
-  double kl_sum = 0.0, kl_max = 0.0;
-  uint32_t matches = 0u;
-
-  for (uint32_t p = 0u; p < n_pos; p++) {
-    const float* r = ref_logits    + (size_t)p * (size_t)V;
-    const float* a = approx_logits + (size_t)p * (size_t)V;
-
-    double r_max = -1e30, r_2nd = -1e30, a_max = -1e30;
-    uint32_t r_arg = 0u, a_arg = 0u;
-
-    for (uint32_t v = 0u; v < V; v++) {
-      double rv = (double)r[v];
-      double av = (double)a[v];
-      if (softcap > 0.0f) {
-        double c = (double)softcap;
-        rv = c * tanh(rv / c);
-        av = c * tanh(av / c);
-      }
-      ref_ss += rv * rv;
-      app_ss += av * av;
-      dot    += rv * av;
-      double diff = rv - av;
-      err_ss += diff * diff;
-
-      if (rv > r_max) { r_2nd = r_max; r_max = rv; r_arg = v; }
-      else if (rv > r_2nd) { r_2nd = rv; }
-      if (av > a_max) { a_max = av; a_arg = v; }
-    }
-
-    if (r_arg == a_arg) {
-      matches++;
-    } else {
-      double margin = r_max - r_2nd;
-      if (out->min_flip_margin < 0.0 || margin < out->min_flip_margin) out->min_flip_margin = margin;
-      if (margin > out->max_flip_margin) out->max_flip_margin = margin;
-    }
-
-    // Exact log-sum-exp KL(P_ref || P_approx)
-    double z_r = 0.0, z_a = 0.0;
-    for (uint32_t v = 0u; v < V; v++) {
-      double rv = (double)r[v];
-      double av = (double)a[v];
-      if (softcap > 0.0f) {
-        double c = (double)softcap;
-        rv = c * tanh(rv / c);
-        av = c * tanh(av / c);
-      }
-      z_r += exp(rv - r_max);
-      z_a += exp(av - a_max);
-    }
-    if (z_r < 1e-300) z_r = 1e-300;
-    if (z_a < 1e-300) z_a = 1e-300;
-    double lse_r = r_max + log(z_r);
-    double lse_a = a_max + log(z_a);
-    double kl = 0.0;
-    for (uint32_t v = 0u; v < V; v++) {
-      double rv = (double)r[v];
-      double av = (double)a[v];
-      if (softcap > 0.0f) {
-        double c = (double)softcap;
-        rv = c * tanh(rv / c);
-        av = c * tanh(av / c);
-      }
-      double log_pr = rv - lse_r;
-      double log_pa = av - lse_a;
-      double pr = exp(log_pr);
-      if (pr > 1e-18) kl += pr * (log_pr - log_pa);
-    }
-    if (kl < 0.0) kl = 0.0;
-    kls[p] = kl;
-    kl_sum += kl;
-    if (kl > kl_max) kl_max = kl;
-  }
-
-  qsort(kls, (size_t)n_pos, sizeof(double), cmp_double_asc);
-  uint32_t idx99 = (uint32_t)((double)(n_pos - 1u) * 0.99);
-  out->top1_matches   = matches;
-  out->top1_agree_pct = 100.0 * (double)matches / (double)n_pos;
-  out->kl_mean        = kl_sum / (double)n_pos;
-  out->kl_p99         = kls[idx99];
-  out->kl_max         = kl_max;
-  out->logit_sqnr_db  = (err_ss > 1e-30) ? (10.0 * log10((ref_ss + 1e-30) / err_ss)) : 99.0;
-  out->logit_cosine   = (ref_ss > 1e-30 && app_ss > 1e-30) ? (dot / sqrt(ref_ss * app_ss)) : 0.0;
-
-  free(kls);
-  return 0;
-}
-
-// ---- EUQ-LoopMix Depth & Sensitivity-Aware Mixed-Precision Planners ---------
-static EuqLlmSpec make_spec(uint32_t fmt, uint32_t cb, uint32_t G, uint32_t hblk, uint32_t extra_flags) {
-  EuqLlmSpec s;
-  s.fmt          = fmt;
-  s.flags        = EUQ_TFLAG_SPLIT_PLANE | EUQ_TFLAG_WARP_SWIZZLE
-                 | (hblk ? EUQ_TFLAG_HADAMARD : 0u)
-                 | (G == 128u ? EUQ_TFLAG_G128 : 0u)
-                 | extra_flags;
-  s.group_size   = G;
-  s.hadamard_blk = hblk;
-  s.rht_seed     = EUQ_LLM_RHT_SEED;
-  s.codebook_id  = cb;
-  return s;
-}
-
-static double spec_bpw(const EuqLlmSpec* s) {
-  if (s->fmt == EUQ_FMT_Q8_SPLIT) return 8.0 + 16.0 / (double)s->group_size;
-  if (s->fmt == EUQ_FMT_H4_SWIZZLE || s->fmt == EUQ_FMT_NF4_PRMT) return 4.0 + 16.0 / (double)s->group_size;
-  if (s->fmt == EUQ_FMT_Q3H)  return 3.0 + 16.0 / (double)s->group_size;
-  if (s->fmt == EUQ_FMT_Q25H) return 2.5 + 16.0 / (double)s->group_size;
-  return 16.0;
-}
-
-int euq_loopmix_plan_inkling(EuqLoopMixTier tier, double sustained_gbs,
-                             int use_screened_unembed, const double* layer_sens_24,
-                             EuqLoopMixModelSummary* out) {
-  if (!out || sustained_gbs <= 0.0) return -1;
-  memset(out, 0, sizeof *out);
-  snprintf(out->model_name, sizeof out->model_name, "Inkling-2-Mini (24L/48v Looped MoE)");
-  out->n_phys_layers    = 24;
-  out->n_visits_per_tok = 48;
-  out->tier             = (int)tier;
-
-  // Exact Inkling 2 Mini shapes from Inkling-2-Mini-SQ-20.strata manifest:
-  //   Attn trunk per layer: wq_du(3072x2304) + gate(3072x2304) + wk(1024x2304) + wv(1024x2304) + wr(384x2304) + wo(2304x3072)
-  //     = 26,738,688 params/layer.
-  //   MoE per expert: gu(2304x2304 = 5,308,416) + dn(2304x1152 = 2,654,208) = 7,962,624 params/expert.
-  //   128 experts/layer (top-8 active/visit); core [6..17] visited 3x/tok, outer [0..5],[18..23] visited 1x/tok.
-  const double attn_params_l = 26738688.0;
-  const double gu_params_e   = 5308416.0;
-  const double dn_params_e   = 2654208.0;
-  const double n_exp         = 128.0;
-  const double top_k         = 8.0;
-
-  double total_model_bytes  = 0.0;
-  double trunk_tok_bytes    = 0.0;
-  double moe_tok_bytes      = 0.0;
-  double total_vis_params   = 0.0;
-  double total_vis_bits     = 0.0;
-
-  for (int l = 0; l < 24; l++) {
-    EuqLoopMixLayerPlan* lp = &out->layers[l];
-    int is_core   = (l >= 6 && l < 18) ? 1 : 0;
-    int is_final  = (l >= 20) ? 1 : 0;
-    int is_early  = (l <= 5) ? 1 : 0;
-    int visits    = is_core ? 3 : 1;
-
-    lp->phys_layer     = l;
-    lp->visits_per_tok = visits;
-    lp->is_loop_core   = is_core;
-    lp->is_boundary    = (l == 0 || is_final) ? 1 : 0;
-    lp->sensitivity_score = layer_sens_24 ? layer_sens_24[l]
-                                          : (is_core ? 3.0 : (is_final ? 2.5 : (l == 0 ? 1.8 : 1.0)));
-
-    uint32_t core_flag = is_core ? EUQ_TFLAG_LOOP_CORE : 0u;
-    uint32_t gu_flag   = EUQ_TFLAG_PAIR_GATE_UP | core_flag;
-
-    if (tier == EUQ_LOOPMIX_QUALITY) {
-      // Quality tier: keep attention trunk & looped core + final L20..23 GU high-fidelity (LM4 4.25 bpw),
-      // down-projections at Q3H (3.25 bpw) in outer/core except final L20..23 at LM4 (4.25 bpw).
-      lp->attn_spec   = (is_core || is_final || l == 0)
-                          ? make_spec(EUQ_FMT_NF4_PRMT, EUQ_CB_LM4, 64u, 64u, core_flag)
-                          : make_spec(EUQ_FMT_H4_SWIZZLE, EUQ_CB_NONE, 64u, 64u, core_flag);
-      lp->moe_gu_spec = (is_core || is_final)
-                          ? make_spec(EUQ_FMT_NF4_PRMT, EUQ_CB_LM4, 64u, 64u, gu_flag)
-                          : make_spec(EUQ_FMT_Q3H, EUQ_CB_LM3, 64u, 64u, gu_flag);
-      lp->moe_dn_spec = is_final
-                          ? make_spec(EUQ_FMT_NF4_PRMT, EUQ_CB_LM4, 64u, 64u, core_flag)
-                          : make_spec(EUQ_FMT_Q3H, EUQ_CB_LM3, 64u, 64u, core_flag);
-    } else if (tier == EUQ_LOOPMIX_BALANCED) {
-      // Balanced tier: LM4 core attention & core GU + final L20..23; Q3H core DN & outer GU; Q25H early outer DN!
-      lp->attn_spec   = (is_core || is_final)
-                          ? make_spec(EUQ_FMT_NF4_PRMT, EUQ_CB_LM4, 64u, 64u, core_flag)
-                          : make_spec(EUQ_FMT_H4_SWIZZLE, EUQ_CB_NONE, 128u, 128u, core_flag);
-      lp->moe_gu_spec = (is_core || is_final)
-                          ? make_spec(EUQ_FMT_H4_SWIZZLE, EUQ_CB_NONE, 64u, 64u, gu_flag)
-                          : make_spec(EUQ_FMT_Q3H, EUQ_CB_LM3, 64u, 64u, gu_flag);
-      lp->moe_dn_spec = is_final
-                          ? make_spec(EUQ_FMT_H4_SWIZZLE, EUQ_CB_NONE, 64u, 64u, core_flag)
-                          : (is_early ? make_spec(EUQ_FMT_Q25H, EUQ_CB_DUAL25, 64u, 64u, core_flag)
-                                      : make_spec(EUQ_FMT_Q3H, EUQ_CB_LM3, 64u, 64u, core_flag));
-    } else {
-      // Turbo tier: sub-3.5 bpw active average! Final L20..23 protected at LM4; core at Q3H (3.25 bpw); early outer at Q25H (2.75 bpw)!
-      lp->attn_spec   = (is_final || l == 0)
-                          ? make_spec(EUQ_FMT_NF4_PRMT, EUQ_CB_LM4, 64u, 64u, core_flag)
-                          : make_spec(EUQ_FMT_H4_SWIZZLE, EUQ_CB_NONE, 128u, 128u, core_flag);
-      lp->moe_gu_spec = is_final
-                          ? make_spec(EUQ_FMT_H4_SWIZZLE, EUQ_CB_NONE, 64u, 64u, gu_flag)
-                          : (is_early ? make_spec(EUQ_FMT_Q25H, EUQ_CB_DUAL25, 64u, 64u, gu_flag)
-                                      : make_spec(EUQ_FMT_Q3H, EUQ_CB_LM3, 64u, 64u, gu_flag));
-      lp->moe_dn_spec = is_final
-                          ? make_spec(EUQ_FMT_Q3H, EUQ_CB_LM3, 64u, 64u, core_flag)
-                          : make_spec(EUQ_FMT_Q25H, EUQ_CB_DUAL25, 64u, 64u, core_flag);
-    }
-
-    double bpw_a  = spec_bpw(&lp->attn_spec);
-    double bpw_gu = spec_bpw(&lp->moe_gu_spec);
-    double bpw_dn = spec_bpw(&lp->moe_dn_spec);
-
-    double layer_trunk_b = attn_params_l * (bpw_a / 8.0);
-    double exp_gu_b      = gu_params_e   * (bpw_gu / 8.0);
-    double exp_dn_b      = dn_params_e   * (bpw_dn / 8.0);
-
-    total_model_bytes += layer_trunk_b + n_exp * (exp_gu_b + exp_dn_b);
-    trunk_tok_bytes   += (double)visits * layer_trunk_b;
-    moe_tok_bytes     += (double)visits * top_k * (exp_gu_b + exp_dn_b);
-
-    total_vis_params  += (double)visits * (attn_params_l + top_k * (gu_params_e + dn_params_e));
-    total_vis_bits    += (double)visits * (attn_params_l * bpw_a + top_k * (gu_params_e * bpw_gu + dn_params_e * bpw_dn));
-  }
-
-  // Embed [201024, 2304] (EUQ-H4 4.25 bpw = 246 MB on disk, ~1.2 KB read/tok)
-  // Unembed [201024, 2304]: LM4 (4.25 bpw = 246 MB full) or Q8_SPLIT/BF16 with i8-dp4a screen (~116 MB read/tok)
-  // Small F32 tensors (routers 24*128*2304*4=28.3 MB, controllers 12*4*(64*4608+2*2304*64)*4=113.2 MB, norms/convs ~12 MB)
-  double embed_bytes   = 201024.0 * 2304.0 * (4.25 / 8.0);
-  double unembed_full  = 201024.0 * 2304.0 * ((tier == EUQ_LOOPMIX_TURBO) ? (4.25 / 8.0) : (8.25 / 8.0));
-  double unembed_tok   = use_screened_unembed ? (201024.0 * 2304.0 * 0.25 + 8192.0 * 2304.0 * 2.0) : unembed_full;
-  double f32_misc_disk = 154.0e6;
-  double misc_kv_tok   = 118.0e6; // routers + loop controllers (36 core visits) + SWA/Global KV @ ctx=2048
-
-  total_model_bytes += embed_bytes + unembed_full + f32_misc_disk;
-
-  out->total_model_gb        = total_model_bytes / 1e9;
-  out->trunk_bytes_per_tok   = trunk_tok_bytes;
-  out->moe_bytes_per_tok     = moe_tok_bytes;
-  out->unembed_bytes_per_tok = unembed_tok;
-  out->misc_kv_bytes_per_tok = misc_kv_tok;
-  out->total_gb_per_tok      = (trunk_tok_bytes + moe_tok_bytes + unembed_tok + misc_kv_tok) / 1e9;
-  out->avg_active_bpw        = (total_vis_params > 0.0) ? (total_vis_bits / total_vis_params) : 0.0;
-
-  // Projected B=1 tok/s from measured sustained GB/s + kernel launch overhead floor (~0.75 ms graph floor)
-  double bw_ms   = (out->total_gb_per_tok / sustained_gbs) * 1000.0;
-  double tot_ms  = bw_ms + 0.75;
-  out->est_toks_s_b1 = 1000.0 / tot_ms;
-  // DSpark Tree-8 W=4 verify (alpha ~3.3 tok/verify on Code; draft ~0.75ms + verify ~1.15*B1)
-  double verify_ms = 0.75 + (bw_ms * 1.12 + 0.85);
-  out->est_toks_s_spec = 3.30 * (1000.0 / verify_ms);
-  return 0;
-}
-
-int euq_loopmix_plan_qwen4(EuqLoopMixTier tier, double sustained_gbs,
-                           const double* layer_sens_40,
-                           EuqLoopMixModelSummary* out) {
-  if (!out || sustained_gbs <= 0.0) return -1;
-  memset(out, 0, sizeof *out);
-  snprintf(out->model_name, sizeof out->model_name, "Qwen4-35B-A3B (40L Hybrid GDN+QSA MoE)");
-  out->n_phys_layers    = 40;
-  out->n_visits_per_tok = 40;
-  out->tier             = (int)tier;
-
-  // Exact Qwen4-35B-A3B shapes from GGUF manifest:
-  //   30 GDN layers: attn_qkv_gate (12288x2048) + ssm_out (2048x4096) = 33,554,432 params
-  //   10 QSA layers: q(8192x2048)+k(512x2048)+v(512x2048)+o(2048x4096) = 27,262,976 params
-  //   40 layers HC: hc_attn_dn(260x8192)+hc_attn_up(8192x256)+hc_ffn_dn(260x8192)+hc_ffn_up(8192x256) = 8,454,144 params/layer
-  //   40 layers MoE: 256 exp (top-8), gate(512x2048)+up(512x2048)=2,097,152, down(2048x512)=1,048,576; plus 1 shared exp
-  const double gu_params_e = 2097152.0;
-  const double dn_params_e = 1048576.0;
-  const double n_exp       = 256.0;
-  const double top_k       = 8.0;
-
-  double total_model_bytes = 0.0;
-  double trunk_tok_bytes   = 0.0;
-  double moe_tok_bytes     = 0.0;
-  double total_vis_params  = 0.0;
-  double total_vis_bits    = 0.0;
-
-  for (int l = 0; l < 40; l++) {
-    EuqLoopMixLayerPlan* lp = &out->layers[l];
-    int is_qsa      = ((l % 4) == 3) ? 1 : 0;
-    int is_boundary = (l <= 3 || l >= 36) ? 1 : 0;
-    double attn_p   = is_qsa ? 27262976.0 : 33554432.0;
-    double hc_p     = 8454144.0;
-    double shexp_p  = gu_params_e + dn_params_e;
-
-    lp->phys_layer        = l;
-    lp->visits_per_tok    = 1;
-    lp->is_loop_core      = is_qsa;
-    lp->is_boundary       = is_boundary;
-    lp->sensitivity_score = layer_sens_40 ? layer_sens_40[l] : (is_boundary ? 2.8 : (is_qsa ? 1.8 : 1.0));
-
-    uint32_t bflag   = is_boundary ? EUQ_TFLAG_LOOP_CORE : 0u;
-    uint32_t gu_flag = EUQ_TFLAG_PAIR_GATE_UP | bflag;
-
-    if (tier == EUQ_LOOPMIX_QUALITY) {
-      lp->attn_spec   = make_spec(EUQ_FMT_NF4_PRMT, EUQ_CB_LM4, 64u, 64u, bflag);
-      lp->moe_gu_spec = is_boundary
-                          ? make_spec(EUQ_FMT_NF4_PRMT, EUQ_CB_LM4, 64u, 64u, gu_flag)
-                          : make_spec(EUQ_FMT_H4_SWIZZLE, EUQ_CB_NONE, 64u, 64u, gu_flag);
-      lp->moe_dn_spec = is_boundary
-                          ? make_spec(EUQ_FMT_NF4_PRMT, EUQ_CB_LM4, 64u, 64u, bflag)
-                          : make_spec(EUQ_FMT_Q3H, EUQ_CB_LM3, 64u, 64u, bflag);
-    } else if (tier == EUQ_LOOPMIX_BALANCED) {
-      lp->attn_spec   = is_boundary
-                          ? make_spec(EUQ_FMT_NF4_PRMT, EUQ_CB_LM4, 64u, 64u, bflag)
-                          : make_spec(EUQ_FMT_H4_SWIZZLE, EUQ_CB_NONE, 64u, 64u, bflag);
-      lp->moe_gu_spec = is_boundary
-                          ? make_spec(EUQ_FMT_H4_SWIZZLE, EUQ_CB_NONE, 64u, 64u, gu_flag)
-                          : make_spec(EUQ_FMT_Q3H, EUQ_CB_LM3, 64u, 64u, gu_flag);
-      lp->moe_dn_spec = is_boundary
-                          ? make_spec(EUQ_FMT_H4_SWIZZLE, EUQ_CB_NONE, 64u, 64u, bflag)
-                          : make_spec(EUQ_FMT_Q3H, EUQ_CB_LM3, 64u, 64u, bflag);
-    } else {
-      lp->attn_spec   = is_boundary
-                          ? make_spec(EUQ_FMT_NF4_PRMT, EUQ_CB_LM4, 64u, 64u, bflag)
-                          : make_spec(EUQ_FMT_H4_SWIZZLE, EUQ_CB_NONE, 128u, 128u, bflag);
-      lp->moe_gu_spec = is_boundary
-                          ? make_spec(EUQ_FMT_H4_SWIZZLE, EUQ_CB_NONE, 64u, 64u, gu_flag)
-                          : make_spec(EUQ_FMT_Q3H, EUQ_CB_LM3, 64u, 64u, gu_flag);
-      lp->moe_dn_spec = is_boundary
-                          ? make_spec(EUQ_FMT_Q3H, EUQ_CB_LM3, 64u, 64u, bflag)
-                          : make_spec(EUQ_FMT_Q25H, EUQ_CB_DUAL25, 64u, 64u, bflag);
-    }
-
-    double bpw_a  = spec_bpw(&lp->attn_spec);
-    double bpw_hc = (tier == EUQ_LOOPMIX_TURBO) ? 4.25 : 8.25; // HC at Q8_SPLIT (Quality/Balanced) or LM4 (Turbo)
-    double bpw_gu = spec_bpw(&lp->moe_gu_spec);
-    double bpw_dn = spec_bpw(&lp->moe_dn_spec);
-
-    double layer_trunk_b = attn_p * (bpw_a / 8.0) + hc_p * (bpw_hc / 8.0) + shexp_p * (bpw_a / 8.0);
-    double exp_gu_b      = gu_params_e * (bpw_gu / 8.0);
-    double exp_dn_b      = dn_params_e * (bpw_dn / 8.0);
-
-    total_model_bytes += layer_trunk_b + n_exp * (exp_gu_b + exp_dn_b);
-    trunk_tok_bytes   += layer_trunk_b;
-    moe_tok_bytes     += top_k * (exp_gu_b + exp_dn_b);
-
-    total_vis_params  += attn_p + hc_p + shexp_p + top_k * (gu_params_e + dn_params_e);
-    total_vis_bits    += attn_p * bpw_a + hc_p * bpw_hc + shexp_p * bpw_a
-                       + top_k * (gu_params_e * bpw_gu + dn_params_e * bpw_dn);
-  }
-
-  // Output.weight [248320, 2048] at LM4 (270 MB) or Q6 (417 MB); token_embd at H4 (270 MB); router+state+KV (~290 MB/tok)
-  double embed_b   = 248320.0 * 2048.0 * (4.25 / 8.0);
-  double unembed_b = 248320.0 * 2048.0 * ((tier == EUQ_LOOPMIX_QUALITY) ? (6.5 / 8.0) : (4.25 / 8.0));
-  double misc_disk = 140.0e6;
-  double misc_tok  = 295.0e6; // routers 84 MB + GDN state R+W 132 MB + QSA KV@2048 42 MB + misc 37 MB
-
-  total_model_bytes += embed_b + unembed_b + misc_disk;
-
-  out->total_model_gb        = total_model_bytes / 1e9;
-  out->trunk_bytes_per_tok   = trunk_tok_bytes;
-  out->moe_bytes_per_tok     = moe_tok_bytes;
-  out->unembed_bytes_per_tok = unembed_b;
-  out->misc_kv_bytes_per_tok = misc_tok;
-  out->total_gb_per_tok      = (trunk_tok_bytes + moe_tok_bytes + unembed_b + misc_tok) / 1e9;
-  out->avg_active_bpw        = (total_vis_params > 0.0) ? (total_vis_bits / total_vis_params) : 0.0;
-
-  double bw_ms  = (out->total_gb_per_tok / sustained_gbs) * 1000.0;
-  double tot_ms = bw_ms + 0.55;
-  out->est_toks_s_b1   = 1000.0 / tot_ms;
-  // 1-layer MTP (blk.40): ~1.72x accepted tokens per step at ~1.06x verify time
-  out->est_toks_s_spec = 1.72 * (1000.0 / (tot_ms * 1.06 + 0.35));
-  return 0;
 }
 
 const char* euq_llm_fmt_name(uint32_t fmt) {

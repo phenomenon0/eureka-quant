@@ -1,6 +1,7 @@
 # Build artifacts (all builds must target scratch OUT=/tmp/eureka-quant-build)
 /build/
 build/
+bad_build/
 *.o
 *.a
 *.so
@@ -20,6 +21,7 @@ build/
 *.strata
 *.gguf
 *.safetensors
+*.npz
 
 # Lean 4 build cache (never commit .lake inside repo)
 .lake/
@@ -31,6 +33,7 @@ lean/.lake/
 # Python / OS / Editor clutter
 __pycache__/
 *.py[cod]
+.pytest_cache/
 .venv/
 .DS_Store
 *.swp

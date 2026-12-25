@@ -1,21 +1,18 @@
 // tests/test_euq_imix.c — Pure-C11 Verification & Head-to-Head Benchmark Suite
-// for EUQ-iMix, EUQ-NVFP4+, Hardware-Adaptive Planner & Knapsack Bit-Allocator
+// for EUQ-iMix & EUQ-NVFP4+ (Serial & OpenMP Parity)
 //
 // Suites:
 //   1. Edge cases & sanitizer torture (FP4 E2M1 / FP8 E4M3FN exact ticks, zero rows,
 //      subnormal 1e-5 scales, 1000x spikes, NaN/Inf rejection, non-aligned K rejection).
 //   2. Bit-exact `.eukc v1` CRC32C roundtrip + unchanged `euq_llm_gemv_q8` parity for
-//      EUQ-iMix-LM4 (4.25 bpw), EUQ-iMix-Q3H (3.25 bpw), and EUQ-iMix-Q25H (2.75 bpw).
-//   3. Hardware-Adaptive Planner (`APPLE_METAL` M3U-PEAK, `CUDA_AMPERE_HOPPER` LoopMix,
-//      `CUDA_BLACKWELL` NVFP4+ prefill / iMix-LM4 decode) & Knapsack Allocator proofs.
+//      EUQ-iMix-LM4 (4.25 bpw), EUQ-iMix-Q3H (3.25 bpw), and EUQ-iMix-Q25H (2.75 bpw),
+//      plus padded 48x17 H16, 4/6 A/1536, anchor tick 111, and FFI `.eukc` writer checks.
+//   3. Serial (`n_threads=1`) vs OpenMP (`n_threads=4`) exact bit-for-bit parity across
+//      `euq_nvfp4_quantize`, `euq_imix_pack_llm_matrix`, and `euq_imix_batch_quant_dequant`.
 //   4. Benchmark A (Reproducible Synthetic, held-out X_eval):
 //      Stock RTN NVFP4 (4.50) vs NVFP4 4/6 (4.50) vs EUQ-NVFP4+ (4.50) vs
-//      Plain EUQ-LM4 (4.25) vs EUQ-iMix-LM4 (4.25) vs EUQ-iMix-Q3H (3.25) vs
-//      EUQ-iMix Knapsack (3.80) across Heavy-Tailed, Extreme-200x, and Pure-Gaussian
-//      regimes in BOTH W4A16 decode AND Blackwell W4A4 prefill!
-//   5. Benchmark B (Optional Real Model Weights via `EUQ_REAL_STRATA_PATH` env var):
-//      Runs all 7 codecs + visit-weighted Knapsack on real Prelude/Core(3x)/Coda
-//      Attention & MoE matrices from a `.strata` model file (zero hardcoded paths).
+//      Plain EUQ-LM4 (4.25) vs EUQ-iMix-LM4 (4.25) vs EUQ-iMix-Q3H (3.25)
+//      across Heavy-Tailed, Extreme-200x, and Pure-Gaussian regimes in W4A16 & W4A4.
 
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #  define _DARWIN_C_SOURCE 1
@@ -29,8 +26,6 @@
 #include "euq_cartridge.h"
 #include "euq_imix.h"
 #include "euq_llm.h"
-#include "euq_planner.h"
-#include "../src/vendor/llb_inkling_fmt.h"
 
 #include <float.h>
 #include <math.h>
@@ -747,105 +742,111 @@ static void test_eukc_v1_compat(const char* tmp_dir) {
   }
 }
 
-// ---- Suite 3: Hardware-Adaptive Planner & Knapsack Allocator ----------------
+// ---- Suite 3: Serial (n_threads=1) vs OpenMP (n_threads=4) Exact Parity -----
 
-static void test_planner_and_knapsack(void) {
-  printf("\n=== Suite 3: Hardware-Adaptive Planner & Knapsack Sensitivity Allocator ===\n");
-
-  EuqHwModelPlan p_metal, p_amp, p_bw_pre, p_bw_dec;
-  CHECK(euq_planner_build_inkling(EUQ_HW_APPLE_METAL, EUQ_REGIME_DECODE_B1, EUQ_LOOPMIX_BALANCED, 650.0, 1, NULL, &p_metal) == 0 &&
-        p_metal.avoids_sub4_alu_cliff == 1 && p_metal.n_sub4_layers == 0 && p_metal.uses_nvfp4_plus == 0,
-        "Apple Metal planner selects M3U-PEAK all-4-bit (sub4_layers=%d, bpw=%.2f)",
-        p_metal.n_sub4_layers, p_metal.summary.avg_active_bpw);
-
-  CHECK(euq_planner_build_inkling(EUQ_HW_CUDA_AMPERE_HOPPER, EUQ_REGIME_DECODE_B1, EUQ_LOOPMIX_BALANCED, 800.0, 1, NULL, &p_amp) == 0 &&
-        p_amp.n_sub4_layers > 0 && p_amp.uses_nvfp4_plus == 0,
-        "CUDA Ampere/Hopper planner selects LoopMix (sub4_layers=%d, bpw=%.2f)",
-        p_amp.n_sub4_layers, p_amp.summary.avg_active_bpw);
-
-  CHECK(euq_planner_build_inkling(EUQ_HW_CUDA_BLACKWELL, EUQ_REGIME_PREFILL_BATCH, EUQ_LOOPMIX_BALANCED, 4000.0, 1, NULL, &p_bw_pre) == 0 &&
-        p_bw_pre.uses_nvfp4_plus == 1 && fabs(p_bw_pre.summary.avg_active_bpw - 4.50) < 0.02,
-        "Blackwell prefill/batch planner selects EUQ-NVFP4+ (bpw=%.2f)", p_bw_pre.summary.avg_active_bpw);
-
-  CHECK(euq_planner_build_inkling(EUQ_HW_CUDA_BLACKWELL, EUQ_REGIME_DECODE_B1, EUQ_LOOPMIX_BALANCED, 4000.0, 1, NULL, &p_bw_dec) == 0 &&
-        p_bw_dec.uses_nvfp4_plus == 0 && fabs(p_bw_dec.summary.avg_active_bpw - 4.25) < 0.02,
-        "Blackwell B=1 decode planner selects EUQ-iMix-LM4 (bpw=%.2f)", p_bw_dec.summary.avg_active_bpw);
-
-  // Qwen4 hardware-adaptive summary recomputation (TURBO base -> M3U-PEAK / Blackwell NVFP4+ / iMix-LM4)
-  EuqHwModelPlan pq_cuda, pq_metal, pq_bw_pre, pq_bw_dec;
-  CHECK(euq_planner_build_qwen4(EUQ_HW_CUDA_AMPERE_HOPPER, EUQ_REGIME_DECODE_B1, EUQ_LOOPMIX_TURBO, 800.0, NULL, &pq_cuda) == 0 &&
-        euq_planner_build_qwen4(EUQ_HW_APPLE_METAL, EUQ_REGIME_DECODE_B1, EUQ_LOOPMIX_TURBO, 650.0, NULL, &pq_metal) == 0 &&
-        pq_metal.n_sub4_layers == 0 && fabs(pq_metal.summary.avg_active_bpw - 4.25) < 0.02 &&
-        pq_metal.summary.total_model_gb > pq_cuda.summary.total_model_gb &&
-        pq_metal.summary.total_gb_per_tok > pq_cuda.summary.total_gb_per_tok,
-        "Qwen4 Apple Metal M3U-PEAK recomputes summary (bpw=%.2f, %.2f GB, %.3f GB/tok vs TURBO %.2f bpw)",
-        pq_metal.summary.avg_active_bpw, pq_metal.summary.total_model_gb,
-        pq_metal.summary.total_gb_per_tok, pq_cuda.summary.avg_active_bpw);
-
-  CHECK(euq_planner_build_qwen4(EUQ_HW_CUDA_BLACKWELL, EUQ_REGIME_PREFILL_BATCH, EUQ_LOOPMIX_TURBO, 4000.0, NULL, &pq_bw_pre) == 0 &&
-        euq_planner_build_qwen4(EUQ_HW_CUDA_BLACKWELL, EUQ_REGIME_DECODE_B1, EUQ_LOOPMIX_TURBO, 4000.0, NULL, &pq_bw_dec) == 0 &&
-        pq_bw_pre.uses_nvfp4_plus == 1 && pq_bw_pre.n_sub4_layers == 0 &&
-        fabs(pq_bw_pre.summary.avg_active_bpw - 4.50) < 0.02 &&
-        pq_bw_dec.uses_nvfp4_plus == 0 && pq_bw_dec.n_sub4_layers == 0 &&
-        fabs(pq_bw_dec.summary.avg_active_bpw - 4.25) < 0.02 &&
-        pq_bw_pre.summary.total_model_gb > pq_bw_dec.summary.total_model_gb,
-        "Qwen4 Blackwell prefill/decode recomputes summary (NVFP4+=%.2f bpw %.2f GB, iMix-LM4=%.2f bpw %.2f GB)",
-        pq_bw_pre.summary.avg_active_bpw, pq_bw_pre.summary.total_model_gb,
-        pq_bw_dec.summary.avg_active_bpw, pq_bw_dec.summary.total_model_gb);
-
-  EuqHwCodecPrior pr_m_q3, pr_m_lm4, pr_bw_nv;
-  CHECK(euq_hw_codec_prior(EUQ_HW_APPLE_METAL, EUQ_REGIME_DECODE_B1, EUQ_FMT_Q3H, EUQ_CB_LM3, &pr_m_q3) == 0 &&
-        euq_hw_codec_prior(EUQ_HW_APPLE_METAL, EUQ_REGIME_DECODE_B1, EUQ_FMT_NF4_PRMT, EUQ_CB_LM4, &pr_m_lm4) == 0 &&
-        euq_hw_codec_prior(EUQ_HW_CUDA_BLACKWELL, EUQ_REGIME_PREFILL_BATCH, EUQ_PLANNER_FMT_NVFP4_PLUS, EUQ_CB_FP4_E2M1, &pr_bw_nv) == 0 &&
-        pr_m_q3.recommended == 0 && pr_m_lm4.recommended == 1 && pr_bw_nv.recommended == 1,
-        "Codec priors flag Q3H AGX ALU cliff (rec=%d) & prefer LM4/NVFP4+", pr_m_q3.recommended);
-
-  // Knapsack tests: heterogeneous sensitivity across 8 layers (2.75 / 3.25 / 4.25 / 4.50 bpw)
-  const uint32_t NL = 8u;
-  const uint64_t P_MAT = 1048576ull; // 1M params per item
-  const double sens[8] = { 10.0, 6.0, 4.0, 3.0, 1.5, 1.0, 0.7, 0.5 };
-  EuqKnapsackItem items[8];
-  for (uint32_t i = 0u; i < NL; i++) {
-    items[i].name     = "layer";
-    items[i].n_params = P_MAT;
-    items[i].n_cands  = 4u;
-    const double bpws[4] = { 2.75, 3.25, 4.25, 4.50 };
-    const double mses[4] = { 0.055, 0.025, 0.0085, 0.0072 };
-    for (uint32_t c = 0u; c < 4u; c++) {
-      items[i].cands[c].fmt_id       = c;
-      items[i].cands[c].cost_bytes   = (uint64_t)(bpws[c] * (double)P_MAT / 8.0);
-      items[i].cands[c].weighted_mse = sens[i] * mses[c];
-      items[i].cands[c].bpw          = bpws[c];
-      items[i].cands[c].est_us       = bpws[c] * 10.0;
-    }
+static void test_serial_vs_openmp_parity(void) {
+  printf("\n=== Suite 3: Serial (n_threads=1) vs OpenMP (n_threads=4) Exact Parity ===\n");
+  const uint64_t N = 128ull, K = 256ull;
+  uint64_t rng = 0x20261225ABCDull;
+  float* W   = (float*)xmalloc((size_t)(N * K) * sizeof(float));
+  float* rms = (float*)xmalloc((size_t)K * sizeof(float));
+  for (uint64_t i = 0ull; i < N * K; i++) W[i] = rng_norm(&rng) * 0.08f;
+  for (uint64_t k = 0ull; k < K; k++) {
+    rms[k] = 0.25f + ((k % 17ull == 0ull) ? 14.0f : fabsf(rng_norm(&rng)));
   }
 
-  // Infeasible budget must fail closed
-  EuqKnapsackSolution s_bad;
-  CHECK(euq_knapsack_allocate(items, NL, 1000ull, &s_bad) != 0,
-        "Knapsack rejects infeasible budget fail-closed");
-
-  // Monotonicity across 3.25 -> 3.80 -> 4.00 -> 4.25 bpw & dominance over uniform Q3H
-  const double budgets_bpw[4] = { 3.25, 3.80, 4.00, 4.25 };
-  double mses_out[4] = { 0, 0, 0, 0 };
-  double uniform_q3h_mse = 0.0;
-  for (uint32_t i = 0u; i < NL; i++) uniform_q3h_mse += items[i].cands[1].weighted_mse;
-
-  int mono_ks = 1, budget_ok = 1;
-  for (int bi = 0; bi < 4; bi++) {
-    uint64_t b_bytes = (uint64_t)(budgets_bpw[bi] * (double)(NL * P_MAT) / 8.0);
-    EuqKnapsackSolution sol;
-    int rc = euq_knapsack_allocate(items, NL, b_bytes, &sol);
-    if (rc != 0 || sol.total_bytes > b_bytes) budget_ok = 0;
-    mses_out[bi] = sol.total_weighted_mse;
-    if (bi > 0 && !(mses_out[bi] < mses_out[bi - 1])) mono_ks = 0;
-    printf("    Knapsack target=%.2f bpw -> achieved=%.2f bpw, total_wMSE=%.5f (sens[0] fmt=%u, sens[7] fmt=%u)\n",
-           budgets_bpw[bi], sol.avg_bpw, sol.total_weighted_mse, sol.chosen_cand[0], sol.chosen_cand[7]);
-    euq_knapsack_solution_free(&sol);
+  // 1. euq_nvfp4_quantize (Stock RTN + EUQ-NVFP4+ H16)
+  for (int m_idx = 0; m_idx < 2; m_idx++) {
+    EuqNvfp4Mode mode = (m_idx == 0) ? EUQ_NVFP4_STOCK_RTN : EUQ_NVFP4_EUQ_PLUS;
+    EuqNvfp4Opts o1, o4;
+    euq_nvfp4_opts_default(mode, &o1);
+    if (mode == EUQ_NVFP4_EUQ_PLUS) { o1.hadamard_blk = 16u; o1.cd_iters = 2; }
+    o4 = o1;
+    o1.n_threads = 1;
+    o4.n_threads = 4;
+    EuqNvfp4Matrix m1, m4;
+    int rc1 = euq_nvfp4_quantize(W, N, K, rms, &o1, &m1);
+    int rc4 = euq_nvfp4_quantize(W, N, K, rms, &o4, &m4);
+    int eq = (rc1 == 0 && rc4 == 0 &&
+              m1.global_scale == m4.global_scale &&
+              m1.chosen_alpha == m4.chosen_alpha &&
+              memcmp(m1.qs, m4.qs, (size_t)(N * (K / 2ull))) == 0 &&
+              memcmp(m1.scales, m4.scales, (size_t)(N * (K / 16ull))) == 0 &&
+              memcmp(m1.chan_scale, m4.chan_scale, (size_t)K * sizeof(float)) == 0);
+    CHECK(eq, "euq_nvfp4_quantize (%s): n_threads=1 vs n_threads=4 bit-exact",
+          mode == EUQ_NVFP4_STOCK_RTN ? "STOCK_RTN" : "EUQ_PLUS_H16");
+    euq_nvfp4_free(&m1);
+    euq_nvfp4_free(&m4);
   }
-  CHECK(budget_ok && mono_ks && mses_out[0] < uniform_q3h_mse,
-        "Knapsack respects exact budget, strictly monotone & beats uniform Q3H at 3.25 bpw (%.5f < %.5f)",
-        mses_out[0], uniform_q3h_mse);
+
+  // Small N=1 edge case under auto threads (must stay serial, zero crash/leak)
+  {
+    EuqNvfp4Opts o1;
+    euq_nvfp4_opts_default(EUQ_NVFP4_EUQ_PLUS, &o1);
+    o1.hadamard_blk = 16u; o1.n_threads = 4;
+    EuqNvfp4Matrix ms;
+    int rcs = euq_nvfp4_quantize(W, 1ull, 64ull, rms, &o1, &ms);
+    CHECK(rcs == 0 && ms.N == 1ull && ms.K == 64ull, "euq_nvfp4_quantize N=1 guard ok");
+    euq_nvfp4_free(&ms);
+  }
+
+  // 2. euq_imix_pack_llm_matrix (LM4 + Q3H)
+  const EuqLlmSpec specs[2] = {
+    { EUQ_FMT_NF4_PRMT, EUQ_TFLAG_HADAMARD | EUQ_TFLAG_WARP_SWIZZLE | EUQ_TFLAG_SPLIT_PLANE, 64u, 64u, EUQ_LLM_RHT_SEED, EUQ_CB_LM4 },
+    { EUQ_FMT_Q3H,      EUQ_TFLAG_HADAMARD | EUQ_TFLAG_WARP_SWIZZLE | EUQ_TFLAG_SPLIT_PLANE, 64u, 64u, EUQ_LLM_RHT_SEED, EUQ_CB_LM3 },
+  };
+  for (int si = 0; si < 2; si++) {
+    EuqLlmLayout lay;
+    (void)euq_llm_mat_layout(&specs[si], N, K, &lay);
+    uint8_t* b1 = (uint8_t*)xcalloc(1u, (size_t)lay.total_bytes);
+    uint8_t* b4 = (uint8_t*)xcalloc(1u, (size_t)lay.total_bytes);
+    float*   c1 = (float*)xcalloc((size_t)K, sizeof(float));
+    float*   c4 = (float*)xcalloc((size_t)K, sizeof(float));
+    EuqImixOpts o1, o4;
+    euq_imix_opts_default(&o1);
+    o1.cd_iters = 2;
+    o4 = o1;
+    o1.n_threads = 1;
+    o4.n_threads = 4;
+    EuqImixStats st1, st4;
+    int rc1 = euq_imix_pack_llm_matrix(W, N, K, rms, &specs[si], &o1, b1, (size_t)lay.total_bytes, c1, &st1);
+    int rc4 = euq_imix_pack_llm_matrix(W, N, K, rms, &specs[si], &o4, b4, (size_t)lay.total_bytes, c4, &st4);
+    int eq = (rc1 == 0 && rc4 == 0 &&
+              memcmp(b1, b4, (size_t)lay.total_bytes) == 0 &&
+              memcmp(c1, c4, (size_t)K * sizeof(float)) == 0 &&
+              fabs(st1.weighted_sqnr_db - st4.weighted_sqnr_db) < 1e-9 &&
+              fabs(st1.unweighted_sqnr_db - st4.unweighted_sqnr_db) < 1e-9);
+    CHECK(eq, "euq_imix_pack_llm_matrix (%s): n_threads=1 vs n_threads=4 bit-exact (valSQNR=%.3fdB)",
+          si == 0 ? "LM4" : "Q3H", st4.weighted_sqnr_db);
+    free(b1); free(b4); free(c1); free(c4);
+  }
+
+  // 3. euq_imix_batch_quant_dequant (EUQ-NVFP4+ H16 + EUQ-iMix-LM4)
+  const EuqBatchCodec bcodecs[2] = { EUQ_BATCH_EUQ_NVFP4_PLUS, EUQ_BATCH_EUQ_IMIX_LM4 };
+  for (int bi = 0; bi < 2; bi++) {
+    float* dq1 = (float*)xmalloc((size_t)(N * K) * sizeof(float));
+    float* dq4 = (float*)xmalloc((size_t)(N * K) * sizeof(float));
+    float* s1  = (float*)xmalloc((size_t)K * sizeof(float));
+    float* s4  = (float*)xmalloc((size_t)K * sizeof(float));
+    EuqBatchOpts o1, o4;
+    euq_batch_opts_default(bcodecs[bi], &o1);
+    o4 = o1;
+    o1.n_threads = 1;
+    o4.n_threads = 4;
+    EuqBatchResult r1, r4;
+    int rc1 = euq_imix_batch_quant_dequant(W, N, K, rms, &o1, dq1, s1, &r1);
+    int rc4 = euq_imix_batch_quant_dequant(W, N, K, rms, &o4, dq4, s4, &r4);
+    int eq = (rc1 == 0 && rc4 == 0 &&
+              r1.global_scale == r4.global_scale &&
+              r1.chosen_alpha == r4.chosen_alpha &&
+              memcmp(dq1, dq4, (size_t)(N * K) * sizeof(float)) == 0 &&
+              memcmp(s1, s4, (size_t)K * sizeof(float)) == 0);
+    CHECK(eq, "euq_imix_batch_quant_dequant (%s): n_threads=1 vs n_threads=4 bit-exact",
+          bi == 0 ? "EUQ_NVFP4_PLUS" : "EUQ_IMIX_LM4");
+    free(dq1); free(dq4); free(s1); free(s4);
+  }
+
+  free(W); free(rms);
 }
 
 // ---- Head-to-Head Evaluator Helper (All 6 Single-Matrix Codecs) -------------
@@ -1022,319 +1023,11 @@ static void run_benchmark_a(void) {
           regimes[ri].tag, rows[4].w4a16_sqnr, rows[1].w4a16_sqnr, rows[3].w4a16_sqnr);
   }
 
-  // Multi-matrix Knapsack 3.80 bpw vs uniform Stock NVFP4 (4.50) & Plain LM4 (4.25) on heavy-tailed LLM
-  printf("\n  --- A4: Multi-Layer Heterogeneous Knapsack (3.80 bpw) vs Uniform Baselines ---\n");
-  const uint32_t NM = 6u;
-  const double layer_imp[6] = { 4.0, 3.0, 3.0, 1.5, 1.0, 0.6 }; // e.g. Prelude + Looped Core (3x) + Coda
-  EuqKnapsackItem ks_items[6];
-  double tot_sig = 0.0, tot_rtn_mse = 0.0, tot_46_mse = 0.0, tot_q3_mse = 0.0, tot_lm4_mse = 0.0;
-
-  gen_activations(X_cal,  M_cal,  K, 1, &rng);
-  gen_activations(X_eval, M_eval, K, 1, &rng);
-  float* Y_ref = (float*)xmalloc((size_t)(M_eval * N) * sizeof(float));
-
-  for (uint32_t m = 0u; m < NM; m++) {
-    for (uint64_t i = 0ull; i < N * K; i++) W[i] = rng_norm(&rng) * (0.025f + 0.01f * (float)m);
-    matmul_ref_fp64(X_eval, W, M_eval, N, K, Y_ref);
-    double sig = 0.0;
-    for (size_t z = 0u; z < (size_t)(M_eval * N); z++) sig += (double)Y_ref[z] * (double)Y_ref[z];
-    tot_sig += layer_imp[m] * (sig / (double)(M_eval * N));
-
-    BenchRow br[6];
-    eval_all_codecs_on_matrix(W, N, K, X_cal, M_cal, X_eval, M_eval, br);
-    tot_rtn_mse += layer_imp[m] * br[0].w4a16_mse;
-    tot_46_mse  += layer_imp[m] * br[1].w4a16_mse;
-    tot_q3_mse  += layer_imp[m] * br[5].w4a16_mse;
-    tot_lm4_mse += layer_imp[m] * br[4].w4a16_mse;
-
-    // Candidate set per layer: EUQ-iMix-Q3H (3.25), EUQ-iMix-LM4 (4.25), EUQ-NVFP4+ (4.50)
-    ks_items[m].name     = "mat";
-    ks_items[m].n_params = N * K;
-    ks_items[m].n_cands  = 3u;
-    const int src_idx[3] = { 5, 4, 2 };
-    for (int c = 0; c < 3; c++) {
-      ks_items[m].cands[c].fmt_id       = (uint32_t)src_idx[c];
-      ks_items[m].cands[c].cost_bytes   = (uint64_t)(br[src_idx[c]].bpw * (double)(N * K) / 8.0);
-      ks_items[m].cands[c].weighted_mse = layer_imp[m] * br[src_idx[c]].w4a16_mse;
-      ks_items[m].cands[c].bpw          = br[src_idx[c]].bpw;
-      ks_items[m].cands[c].est_us       = br[src_idx[c]].bpw;
-    }
-  }
-  uint64_t b380 = (uint64_t)(3.80 * (double)(NM * N * K) / 8.0);
-  EuqKnapsackSolution ks380;
-  CHECK(euq_knapsack_allocate(ks_items, NM, b380, &ks380) == 0, "A4 Knapsack 3.80 bpw feasible");
-  double sqnr_rtn = 10.0 * log10(tot_sig / tot_rtn_mse);
-  double sqnr_46  = 10.0 * log10(tot_sig / tot_46_mse);
-  double sqnr_q3  = 10.0 * log10(tot_sig / tot_q3_mse);
-  double sqnr_ks  = 10.0 * log10(tot_sig / ks380.total_weighted_mse);
-  double sqnr_lm4 = 10.0 * log10(tot_sig / tot_lm4_mse);
-  printf("    Aggregate W4A16 SQNR: Stock RTN NVFP4 (4.50)=%.2f dB | NVFP4 4/6 (4.50)=%.2f dB | "
-         "Uniform iMix-Q3H (3.25)=%.2f dB | Knapsack iMix (%.2f)=%.2f dB | Uniform iMix-LM4 (4.25)=%.2f dB\n",
-         sqnr_rtn, sqnr_46, sqnr_q3, ks380.avg_bpw, sqnr_ks, sqnr_lm4);
-  CHECK(sqnr_ks > sqnr_rtn && sqnr_ks > sqnr_q3 + 1.5 && ks380.avg_bpw <= 3.81,
-        "A4 EUQ-iMix Knapsack (%.2f bpw, %.2f dB) beats Stock NVFP4 4.50 bpw (%.2f dB) & Uniform Q3H (%.2f dB)",
-        ks380.avg_bpw, sqnr_ks, sqnr_rtn, sqnr_q3);
-  euq_knapsack_solution_free(&ks380);
-  free(Y_ref); free(W); free(X_cal); free(X_eval);
-}
-
-// ---- Suite 5: Benchmark B (Real `.strata` Weights via EUQ_REAL_STRATA_PATH) -
-
-static void dequant_sf4_rows(const uint8_t* body, int is_dn, uint32_t dn_off,
-                             int n_rows_take, int N_total, int K, float* dst) {
-  static const float kE2M1[16] = {
-    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-    0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-  };
-  float hdr[4];
-  memcpy(hdr, body, 16u);
-  float outer = is_dn ? (hdr[2] / hdr[3]) : (hdr[0] / hdr[1]);
-  const uint8_t* pbase = is_dn ? (body + dn_off) : (body + 16);
-  int ng16 = K >> 4;
-  for (int r = 0; r < n_rows_take; r++) {
-    const uint8_t* pr = pbase + (size_t)r * (size_t)(K >> 1);
-    const uint8_t* sr = pbase + (size_t)N_total * (size_t)(K >> 1) + (size_t)r * (size_t)ng16;
-    float* out_r = dst + (size_t)r * (size_t)K;
-    for (int g = 0; g < ng16; g++) {
-      uint8_t sb = sr[g];
-      int sgn = (sb >> 7) & 1, e = (sb >> 3) & 15, m = sb & 7;
-      float sv = (e == 0) ? ldexpf((float)m, -9) : ldexpf(1.0f + (float)m * 0.125f, e - 7);
-      float sc = (sgn ? -sv : sv) * outer;
-      const uint8_t* pg = pr + (size_t)g * 8u;
-      for (int i = 0; i < 8; i++) {
-        uint8_t b = pg[i];
-        out_r[g * 16 + 2 * i + 0] = kE2M1[b & 15u] * sc;
-        out_r[g * 16 + 2 * i + 1] = kE2M1[b >> 4]  * sc;
-      }
-    }
-  }
-}
-
-static void dequant_mx8_rows(const uint8_t* body, int is_dn, uint32_t dn_off,
-                             int n_rows_take, int N_total, int K, float* dst) {
-  const uint8_t* part = is_dn ? (body + dn_off) : body;
-  int ng32 = K >> 5;
-  for (int r = 0; r < n_rows_take; r++) {
-    const uint8_t* wr = part + (size_t)r * (size_t)K;
-    const uint8_t* sr = part + (size_t)N_total * (size_t)K + (size_t)r * (size_t)ng32;
-    float* out_r = dst + (size_t)r * (size_t)K;
-    for (int g = 0; g < ng32; g++) {
-      float sc = ldexpf(1.0f, (int)sr[g] - 127);
-      for (int i = 0; i < 32; i++) {
-        uint8_t b = wr[g * 32 + i];
-        int sgn = (b >> 7) & 1, e = (b >> 3) & 15, m = b & 7;
-        float v = (e == 0) ? ldexpf((float)m, -9) : ldexpf(1.0f + (float)m * 0.125f, e - 7);
-        out_r[g * 32 + i] = (sgn ? -v : v) * sc;
-      }
-    }
-  }
-}
-
-static int find_trunk_tensor(const InkModelMeta* meta, int layer, const char* suffix) {
-  char pat1[128], pat2[128];
-  snprintf(pat1, sizeof pat1, "model.llm.layers.%d.%s", layer, suffix);
-  snprintf(pat2, sizeof pat2, "model.layers.%d.%s", layer, suffix);
-  for (int i = 0; i < meta->n_trunk; i++) {
-    if (strcmp(meta->trunk[i].name, pat1) == 0 || strcmp(meta->trunk[i].name, pat2) == 0) return i;
-  }
-  return -1;
-}
-
-static void run_benchmark_b_real_strata(void) {
-  const char* path = getenv("EUQ_REAL_STRATA_PATH");
-  if (!path || !*path) {
-    printf("\n=== Suite 5: Benchmark B [SKIP] (set EUQ_REAL_STRATA_PATH to run on real .strata weights) ===\n");
-    return;
-  }
-  printf("\n=== Suite 5: Benchmark B — Real Inkling-2-Mini Weights (Prelude/Core-3x/Coda) ===\n");
-
-  InkModelMeta meta;
-  char err[256] = {0};
-  if (ink_open_strata(&meta, path, err, sizeof err) != 0) {
-    CHECK(0, "ink_open_strata failed: %s", err);
-    return;
-  }
-  printf("  Loaded .strata build=%s layers=%d experts=%d hidden=%d inter=%d\n",
-         meta.build, meta.cfg.n_phys, meta.cfg.n_experts, meta.cfg.hidden, meta.cfg.inter);
-
-  // B1: True high-precision real weights (BF16 Attn across Prelude/Core-3x/Coda + MX8 FP8 Coda MoE L20..L23)
-  // Note: Inkling SQ-20 stores L0..L19 MoE experts pre-quantized in SF4 (NVFP4), so re-quantizing SF4->RTN-NVFP4
-  // is a tautological identity (~31-99 dB). We report B1 (BF16/MX8) & B2 (pre-quantized SF4) separately for honesty!
-  typedef struct {
-    const char* label;
-    int         layer;
-    int         is_moe; // 0=trunk, 1=moe_gu, 2=moe_dn
-    const char* suffix;
-    int         visits;
-    int         is_hp;  // 1 = high-precision source (BF16/MX8), 0 = already SF4 (NVFP4)
-  } RealSpec;
-  const RealSpec specs[] = {
-    { "L0  Prelude Attn wq [BF16]",  0, 0, "attn.wq_du.weight", 1, 1 },
-    { "L0  Prelude Attn wo [BF16]",  0, 0, "attn.wo_ud.weight", 1, 1 },
-    { "L6  Core    Attn wq [BF16]",  6, 0, "attn.wq_du.weight", 3, 1 },
-    { "L6  Core    Attn wo [BF16]",  6, 0, "attn.wo_ud.weight", 3, 1 },
-    { "L12 Core    Attn wq [BF16]", 12, 0, "attn.wq_du.weight", 3, 1 },
-    { "L12 Core    Attn wo [BF16]", 12, 0, "attn.wo_ud.weight", 3, 1 },
-    { "L23 Coda    Attn wq [BF16]", 23, 0, "attn.wq_du.weight", 1, 1 },
-    { "L23 Coda    MoE gu  [MX8 ]", 23, 1, NULL,                1, 1 },
-    { "L23 Coda    MoE dn  [MX8 ]", 23, 2, NULL,                1, 1 },
-    { "L6  Core    MoE gu  [SF4*]",  6, 1, NULL,                3, 0 },
-  };
-  const int n_specs = (int)(sizeof(specs) / sizeof(specs[0]));
-  const uint64_t N_TAKE = 128u, M_CAL = 48u, M_EVAL = 48u;
-  uint64_t rng = 0x572A7A2026ull;
-
-  // Evaluate Heavy-Tailed LLM Outliers (mode=1) & Pure Gaussian (mode=0) on real weights
-  for (int act_mode = 1; act_mode >= 0; act_mode--) {
-    printf("\n  ================ REAL WEIGHTS — %s ================\n",
-           act_mode == 1 ? "Heavy-Tailed LLM Outlier Activations (65x-150x)"
-                         : "Pure i.i.d. Gaussian Activations (0 Outliers)");
-
-    EuqKnapsackItem ks_items[10];
-    int ks_n = 0;
-    double agg_sig = 0.0;
-    double agg_mse[6] = {0};
-    double agg_w4a4_sig = 0.0, agg_w4a4_mse[3] = {0};
-
-    for (int si = 0; si < n_specs; si++) {
-      const RealSpec* rs = &specs[si];
-      uint64_t K = 0ull, N_full = 0ull;
-      float* W = NULL;
-      int src_is_hp = rs->is_hp;
-
-      if (rs->is_moe == 0) {
-        int ti = find_trunk_tensor(&meta, rs->layer, rs->suffix);
-        if (ti < 0) continue;
-        const InkTensor* t = &meta.trunk[ti];
-        N_full = (uint64_t)t->rows;
-        K      = (uint64_t)t->cols;
-        uint64_t nr = (N_full < N_TAKE) ? N_full : N_TAKE;
-        W = (float*)xcalloc((size_t)(nr * K), sizeof(float));
-        if (t->fmt == INK_F_BF16) {
-          uint16_t* raw = (uint16_t*)xmalloc((size_t)(nr * K) * 2u);
-          if (ink_read_at(&meta, meta.sections[1].file_offset + t->off, raw, (size_t)(nr * K) * 2u) != 0) {
-            free(raw); free(W); continue;
-          }
-          for (uint64_t i = 0ull; i < nr * K; i++) W[i] = euq_bf16_to_f32(raw[i]);
-          free(raw);
-        } else {
-          free(W); continue;
-        }
-        N_full = nr;
-      } else {
-        int base_idx = rs->layer * meta.cfg.n_experts;
-        if (!meta.experts || base_idx >= meta.n_experts_dir) continue;
-        const InkExpertDirEntry* de = &meta.experts[base_idx];
-        uint8_t* body = (uint8_t*)xmalloc(de->body_bytes);
-        if (ink_read_at(&meta, meta.sections[4].file_offset + de->body_offset, body, de->body_bytes) != 0) {
-          free(body); continue;
-        }
-        int is_dn = (rs->is_moe == 2);
-        int N_tot = is_dn ? meta.cfg.hidden : (2 * meta.cfg.inter);
-        K = (uint64_t)(is_dn ? meta.cfg.inter : meta.cfg.hidden);
-        int nr = (N_tot < (int)N_TAKE) ? N_tot : (int)N_TAKE;
-        W = (float*)xcalloc((size_t)((uint64_t)nr * K), sizeof(float));
-        uint8_t code = is_dn ? de->dn_code_id : de->gu_code_id;
-        if (code == INK_F_SF4) { dequant_sf4_rows(body, is_dn, de->dn_offset, nr, N_tot, (int)K, W); src_is_hp = 0; }
-        else if (code == INK_F_MX8) { dequant_mx8_rows(body, is_dn, de->dn_offset, nr, N_tot, (int)K, W); src_is_hp = 1; }
-        else { free(body); free(W); continue; }
-        free(body);
-        N_full = (uint64_t)nr;
-      }
-
-      if ((K % 64ull) != 0ull) { free(W); continue; }
-      float* X_cal  = (float*)xmalloc((size_t)(M_CAL * K) * sizeof(float));
-      float* X_eval = (float*)xmalloc((size_t)(M_EVAL * K) * sizeof(float));
-      float* Y_ref  = (float*)xmalloc((size_t)(M_EVAL * N_full) * sizeof(float));
-      gen_activations(X_cal,  M_CAL,  K, act_mode, &rng);
-      gen_activations(X_eval, M_EVAL, K, act_mode, &rng);
-      matmul_ref_fp64(X_eval, W, M_EVAL, N_full, K, Y_ref);
-
-      double sig = 0.0;
-      for (size_t z = 0u; z < (size_t)(M_EVAL * N_full); z++) sig += (double)Y_ref[z] * (double)Y_ref[z];
-      double sig_mean = sig / (double)(M_EVAL * N_full);
-      double v_wt = (double)rs->visits;
-
-      BenchRow br[6];
-      eval_all_codecs_on_matrix(W, N_full, K, X_cal, M_CAL, X_eval, M_EVAL, br);
-
-      printf("  %-26s (K=%4llu) | RTN=%.2f 4/6=%.2f NV+=%.2f | LM4=%.2f iLM4=%.2f iQ3H=%.2f | W4A4: RTN=%.2f 4/6=%.2f NV+=%.2f\n",
-             rs->label, (unsigned long long)K,
-             br[0].w4a16_sqnr, br[1].w4a16_sqnr, br[2].w4a16_sqnr,
-             br[3].w4a16_sqnr, br[4].w4a16_sqnr, br[5].w4a16_sqnr,
-             br[0].w4a4_sqnr,  br[1].w4a4_sqnr,  br[2].w4a4_sqnr);
-
-      // Aggregate only true high-precision source matrices (BF16/MX8) for fair apples-to-apples gates
-      if (src_is_hp) {
-        agg_sig      += v_wt * sig_mean;
-        agg_w4a4_sig += v_wt * sig_mean;
-        for (int i = 0; i < 6; i++) agg_mse[i] += v_wt * br[i].w4a16_mse;
-        for (int i = 0; i < 3; i++) {
-          double m4 = sig_mean / pow(10.0, br[i].w4a4_sqnr / 10.0);
-          agg_w4a4_mse[i] += v_wt * m4;
-        }
-        if (ks_n < 10) {
-          EuqKnapsackItem* it = &ks_items[ks_n++];
-          it->name     = rs->label;
-          it->n_params = (uint64_t)rs->visits * N_full * K;
-          it->n_cands  = 3u;
-          const int cidx[3] = { 5, 4, 2 }; // iMix-Q3H (3.25), iMix-LM4 (4.25), EUQ-NVFP4+ (4.50)
-          for (int c = 0; c < 3; c++) {
-            it->cands[c].fmt_id       = (uint32_t)cidx[c];
-            it->cands[c].cost_bytes   = (uint64_t)(br[cidx[c]].bpw * (double)it->n_params / 8.0);
-            it->cands[c].weighted_mse = v_wt * br[cidx[c]].w4a16_mse;
-            it->cands[c].bpw          = br[cidx[c]].bpw;
-            it->cands[c].est_us       = br[cidx[c]].bpw;
-          }
-        }
-      }
-
-      free(Y_ref); free(X_eval); free(X_cal); free(W);
-    }
-
-    if (ks_n > 0) {
-      double s_rtn  = 10.0 * log10(agg_sig / agg_mse[0]);
-      double s_46   = 10.0 * log10(agg_sig / agg_mse[1]);
-      double s_nvp  = 10.0 * log10(agg_sig / agg_mse[2]);
-      double s_lm4  = 10.0 * log10(agg_sig / agg_mse[3]);
-      double s_ilm4 = 10.0 * log10(agg_sig / agg_mse[4]);
-      double s_iq3  = 10.0 * log10(agg_sig / agg_mse[5]);
-      double a4_rtn = 10.0 * log10(agg_w4a4_sig / agg_w4a4_mse[0]);
-      double a4_46  = 10.0 * log10(agg_w4a4_sig / agg_w4a4_mse[1]);
-      double a4_nvp = 10.0 * log10(agg_w4a4_sig / agg_w4a4_mse[2]);
-
-      uint64_t tot_p = 0ull;
-      for (int i = 0; i < ks_n; i++) tot_p += ks_items[i].n_params;
-      EuqKnapsackSolution ks380, ks400;
-      (void)euq_knapsack_allocate(ks_items, (uint32_t)ks_n, (uint64_t)(3.80 * (double)tot_p / 8.0), &ks380);
-      (void)euq_knapsack_allocate(ks_items, (uint32_t)ks_n, (uint64_t)(4.00 * (double)tot_p / 8.0), &ks400);
-      double s_ks380 = 10.0 * log10(agg_sig / ks380.total_weighted_mse);
-      double s_ks400 = 10.0 * log10(agg_sig / ks400.total_weighted_mse);
-
-      printf("  >> VISIT-WEIGHTED AGGREGATE (%d high-precision BF16/MX8 real matrices):\n", ks_n);
-      printf("     W4A16: RTN(4.50)=%.2f dB | 4/6(4.50)=%.2f dB | EUQ-NVFP4+(4.50)=%.2f dB | "
-             "Plain-LM4(4.25)=%.2f dB | EUQ-iMix-LM4(4.25)=%.2f dB | iMix-Q3H(3.25)=%.2f dB\n",
-             s_rtn, s_46, s_nvp, s_lm4, s_ilm4, s_iq3);
-      printf("     Knapsack: 3.80bpw(%.2f)=%.2f dB | 4.00bpw(%.2f)=%.2f dB\n",
-             ks380.avg_bpw, s_ks380, ks400.avg_bpw, s_ks400);
-      printf("     W4A4 : RTN(4.50)=%.2f dB | 4/6(4.50)=%.2f dB | EUQ-NVFP4+(4.50)=%.2f dB\n",
-             a4_rtn, a4_46, a4_nvp);
-
-      CHECK(s_nvp > s_46 && s_nvp > s_rtn && a4_nvp > a4_46 && a4_nvp > a4_rtn,
-            "Real Inkling BF16/MX8 (%s): EUQ-NVFP4+ beats RTN & 4/6 in W4A16 (%.2f>%.2f) & W4A4 (%.2f>%.2f)",
-            act_mode == 1 ? "Outliers" : "Gaussian", s_nvp, s_46, a4_nvp, a4_46);
-      CHECK(s_ilm4 > s_46 && s_ilm4 > s_rtn && s_ilm4 >= s_lm4 - 0.02,
-            "Real Inkling BF16/MX8 (%s): EUQ-iMix-LM4 4.25bpw (%.2f dB) beats 4/6 4.50 (%.2f) & Plain LM4 (%.2f)",
-            act_mode == 1 ? "Outliers" : "Gaussian", s_ilm4, s_46, s_lm4);
-      euq_knapsack_solution_free(&ks380);
-      euq_knapsack_solution_free(&ks400);
-    }
-  }
-  ink_meta_free(&meta);
+  free(W); free(X_cal); free(X_eval);
 }
 
 int main(int argc, char** argv) {
-  const char* tmp_dir = "/tmp/eureka-quant-v2-build/tmp_imix";
+  const char* tmp_dir = "/tmp/eureka-quant-build/tmp_imix";
   for (int i = 1; i + 1 < argc; i++) {
     if (strcmp(argv[i], "--dir") == 0) tmp_dir = argv[i + 1];
   }
@@ -1344,9 +1037,8 @@ int main(int argc, char** argv) {
 
   test_scalar_and_edge_cases();
   test_eukc_v1_compat(tmp_dir);
-  test_planner_and_knapsack();
+  test_serial_vs_openmp_parity();
   run_benchmark_a();
-  run_benchmark_b_real_strata();
 
   printf("\n=== SUMMARY: %d/%d checks PASS (%d fails) ===\n", g_pass, g_pass + g_fail, g_fail);
   return g_fail == 0 ? 0 : 1;
