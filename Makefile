@@ -10,6 +10,7 @@ GCC ?= gcc
 METAL_STD ?= auto
 
 UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
 CFLAGS_COMMON := -std=c11 -Iinclude -Wall -Wextra -Werror
 ifeq ($(UNAME_S),Darwin)
   LDFLAGS_COMMON := -lm -lpthread
@@ -22,13 +23,18 @@ else
   SHLIB_EXT := so
   SHLIB_OMP := -fopenmp
 endif
+ifneq (,$(filter x86_64 amd64 AMD64,$(UNAME_M)))
+  CUDA_HOST_ARCH_FLAGS := -Xcompiler -msse4.2
+else
+  CUDA_HOST_ARCH_FLAGS :=
+endif
 
 CORE_SRCS := src/euq_llm.c src/euq_dit.c src/euq_mm.c src/euq_imix.c src/euq_planner.c
 CLI_SRCS := src/euq_cli.c $(CORE_SRCS)
 REPACK_SRCS := src/euq_inkling_repack.c src/euq_llm.c src/euq_imix.c src/vendor/clef3/json.c
 IMIX_TEST_SRCS := tests/test_euq_imix.c src/euq_imix.c src/euq_planner.c src/euq_llm.c src/vendor/clef3/json.c
 
-.PHONY: all build lib-imix check-out test-c test-gcc test-asan test-metal test-lean verify clean
+.PHONY: all build lib-imix lib-cuda-rt check-out test-c test-gcc test-asan test-metal test-lean verify clean
 
 all: build
 
@@ -51,6 +57,13 @@ lib-imix: check-out
 	$(CC) $(CFLAGS_COMMON) -O3 -fPIC -shared $(SHLIB_OMP) \
 	  src/euq_imix.c src/euq_llm.c -lm -lpthread -o "$(OUT)/libeuq_imix.$(SHLIB_EXT)"
 	@ls -lh "$(OUT)/libeuq_imix.$(SHLIB_EXT)"
+
+CUDA_ARCH ?= sm_86
+lib-cuda-rt: check-out
+	@mkdir -p "$(OUT)"
+	nvcc -O3 -arch=$(CUDA_ARCH) -Xcompiler -fPIC $(CUDA_HOST_ARCH_FLAGS) -shared \
+	  -Iinclude -Ikernels/cuda kernels/cuda/euq_cuda_rt.cu -o "$(OUT)/libeuq_cuda_rt.$(SHLIB_EXT)"
+	@ls -lh "$(OUT)/libeuq_cuda_rt.$(SHLIB_EXT)"
 
 test-c: check-out
 	@mkdir -p "$(OUT)/bin" "$(OUT)/tmp_llm" "$(OUT)/tmp_mm" "$(OUT)/tmp_imix"

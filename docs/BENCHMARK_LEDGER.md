@@ -22,6 +22,8 @@ Every number in this ledger comes from a real-hardware run with its source recei
 
 *Exclusive 12 GB boundary (`EUQ-iMix-TURBO`, `H4`/`LM4`/`Q3H`/`Q25H`):* `11.83 GiB` Load / `11.84 GiB` Plain B=1 (`< 12.0 GiB`, tight headless margin) / `12.22 GiB` `+DSpark` (`> 12.0 GiB`) at `ctx=4096`; `11.77 GiB` Load / `11.78 GiB` Plain (`181.5 tok/s`) / `12.13 GiB` `+DSpark` (`212.3 tok/s`) at `ctx=2048`. Physical 12 GB card boot testing remains queued.
 
+*Live Bend App / `eureka-engine` 112-case E2E corpus (`0` OOM, RTX 3090):* `Inkling-2-Mini-EUQ-iMix-{TURBO,BALANCED}.eukc` verified end-to-end through the native desktop server at **`115–296.4 tok/s`** (with exact `1,580`-token needle recall), alongside `Inkling-2-Mini-SQ-10.strata` at `214.5 tok/s`. See [omenworks.dev/eureka-engine](https://omenworks.dev/eureka-engine/).
+
 ### 1.2 Historical Multi-Mode CUDA Graph & Speculative Sweep (`peak_results.json`, 5-Prompt Median)
 
 | Tier | CUDA Graph M=1 (`ms`) | `plain_b1` Mean tok/s | `dspark_q8_t5` Mean tok/s (`mean α`) | `dspark_euq_t5_q2h` Mean tok/s (`mean α`) | `dspark_q8_t8` Mean tok/s (`mean α`) | `draft_4l_k4` Mean tok/s (`mean α`) |

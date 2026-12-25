@@ -868,6 +868,33 @@ int euq_nvfp4_quantize(const float* W_f32, uint64_t N, uint64_t K,
                ? opts.global_scale_override
                : nvfp4_compute_global_scale(W_f32, N, K, cscale, hblk, opts.rht_seed, (uint32_t)opts.mode, row_b);
 
+#ifdef _OPENMP
+  int omp_oom = 0;
+  #pragma omp parallel reduction(|:omp_oom)
+  {
+    float* t_row_b = (float*)malloc((size_t)K * sizeof(float));
+    if (!t_row_b) {
+      omp_oom = 1;
+    } else {
+      #pragma omp for schedule(static)
+      for (int64_t ri = 0; ri < (int64_t)N; ri++) {
+        uint64_t r = (uint64_t)ri;
+        const float* wr = W_f32 + (size_t)r * (size_t)K;
+        for (uint64_t k = 0ull; k < K; k++) t_row_b[k] = wr[k] * cscale[k];
+        if (hblk > 0u) (void)euq_imix_fwht_forward(t_row_b, K, hblk, opts.rht_seed);
+        nvfp4_quant_row(t_row_b, u_ptr, W_mat, K, (uint32_t)opts.mode, hblk, gs,
+                        opts.cd_iters,
+                        qs + (size_t)r * (size_t)(K / 2ull),
+                        scales + (size_t)r * (size_t)(K / 16ull), NULL);
+      }
+      free(t_row_b);
+    }
+  }
+  if (omp_oom) {
+    free(qs); free(scales); free(cscale); free(u_vec); free(row_b); free(W_mat);
+    return -1;
+  }
+#else
   for (uint64_t r = 0ull; r < N; r++) {
     const float* wr = W_f32 + (size_t)r * (size_t)K;
     for (uint64_t k = 0ull; k < K; k++) row_b[k] = wr[k] * cscale[k];
@@ -877,6 +904,7 @@ int euq_nvfp4_quantize(const float* W_f32, uint64_t N, uint64_t K,
                     qs + (size_t)r * (size_t)(K / 2ull),
                     scales + (size_t)r * (size_t)(K / 16ull), NULL);
   }
+#endif
 
   free(u_vec);
   free(row_b);
@@ -1591,7 +1619,143 @@ int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
 
   double w_sig = 0.0, w_err = 0.0, u_sig = 0.0, u_err = 0.0;
   double w_hat2 = 0.0, w_dot = 0.0, u_hat2 = 0.0, u_dot = 0.0;
+  int row_err = 0;
 
+#ifdef _OPENMP
+  #pragma omp parallel if (!pair_gu && N >= 64ull) \
+      reduction(+:w_sig, w_err, u_sig, u_err, w_hat2, w_dot, u_hat2, u_dot) \
+      reduction(|:row_err)
+  {
+    float*    t_row  = (float*)malloc((size_t)K * sizeof(float));
+    float*    t_dq   = (float*)malloc((size_t)K * sizeof(float));
+    uint8_t*  t_code = (uint8_t*)malloc((size_t)K);
+    uint8_t*  t_zone = (uint8_t*)malloc((size_t)(K / 2ull));
+    uint16_t* t_sc   = (uint16_t*)malloc((size_t)ng * sizeof(uint16_t));
+    int       t_err  = 0;
+    if (!t_row || !t_dq || !t_code || !t_zone || !t_sc) {
+      row_err = 1;
+      t_err = 1;
+    } else {
+      #pragma omp for schedule(static)
+      for (int64_t ri = 0; ri < (int64_t)N; ri++) {
+        if (t_err) continue;
+        uint64_t r = (uint64_t)ri;
+        const float* wr = W_f32 + (size_t)r * (size_t)K;
+        for (uint64_t k = 0ull; k < K; k++) t_row[k] = wr[k] * s_vec[k];
+        if (spec->hadamard_blk > 0u) {
+          if (euq_fwht_forward(t_row, K, spec->hadamard_blk, spec->rht_seed) != 0) {
+            row_err = 1;
+            t_err = 1;
+            continue;
+          }
+        }
+
+        imix_quant_llm_row(t_row, u_ptr, W_mat, K, spec, opts.cd_iters,
+                           t_code, t_zone, t_sc, t_dq);
+
+        if (spec->fmt == EUQ_FMT_Q8_SPLIT) {
+          int8_t* qrow = (int8_t*)(p0 + r * K);
+          for (uint64_t g = 0ull; g < ng; g++) imix_store_u16_le(p1 + (r * ng + g) * 2ull, t_sc[g]);
+          memcpy(qrow, t_code, (size_t)K);
+        } else if (spec->fmt == EUQ_FMT_H4_SWIZZLE || spec->fmt == EUQ_FMT_NF4_PRMT) {
+          for (uint64_t g = 0ull; g < ng; g++) {
+            if (pair_gu) imix_store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, t_sc[g]);
+            else         imix_store_u16_le(p1 + (r * ng + g) * 2ull, t_sc[g]);
+          }
+          if (pair_gu) {
+            uint64_t j = r >> 1, half = r & 1ull, n_st = K / 256ull;
+            for (uint64_t t = 0ull; t < n_st; t++) {
+              uint8_t* st_dst = p0 + (j * n_st + t) * 256ull + half * 128ull;
+              for (uint64_t b = 0ull; b < 8ull; b++) {
+                const uint8_t* src32 = t_code + t * 256ull + b * 32ull;
+                if (spec->fmt == EUQ_FMT_H4_SWIZZLE) imix_pack32_h4(src32, st_dst + b * 16ull);
+                else                                 imix_pack32_nf4(src32, st_dst + b * 16ull);
+              }
+            }
+          } else {
+            uint8_t* rdst = p0 + r * (K / 2ull);
+            for (uint64_t b = 0ull; b < K / 32ull; b++) {
+              if (spec->fmt == EUQ_FMT_H4_SWIZZLE) imix_pack32_h4(t_code + b * 32ull, rdst + b * 16ull);
+              else                                 imix_pack32_nf4(t_code + b * 32ull, rdst + b * 16ull);
+            }
+          }
+        } else if (spec->fmt == EUQ_FMT_Q3H) {
+          for (uint64_t g = 0ull; g < ng; g++) {
+            if (pair_gu) imix_store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, t_sc[g]);
+            else         imix_store_u16_le(p1 + (r * ng + g) * 2ull, t_sc[g]);
+          }
+          if (pair_gu) {
+            uint64_t j = r >> 1, half = r & 1ull, n_st = K / 256ull;
+            for (uint64_t t = 0ull; t < n_st; t++) {
+              uint8_t* q2_dst = p0 + (j * n_st + t) * 128ull + half * 64ull;
+              uint8_t* q1_dst = p2 + (j * n_st + t) * 64ull  + half * 32ull;
+              for (uint64_t b = 0ull; b < 4ull; b++) {
+                const uint8_t* c64 = t_code + t * 256ull + b * 64ull;
+                imix_pack64_q2(c64, q2_dst + b * 16ull);
+                imix_pack64_q3h_hi(c64, q1_dst + b * 8ull);
+              }
+            }
+          } else {
+            uint8_t* q2_row = p0 + r * (K / 4ull);
+            uint8_t* q1_row = p2 + r * (K / 8ull);
+            for (uint64_t b = 0ull; b < K / 64ull; b++) {
+              imix_pack64_q2(t_code + b * 64ull, q2_row + b * 16ull);
+              imix_pack64_q3h_hi(t_code + b * 64ull, q1_row + b * 8ull);
+            }
+          }
+        } else if (spec->fmt == EUQ_FMT_Q25H) {
+          for (uint64_t g = 0ull; g < ng; g++) {
+            if (pair_gu) imix_store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, t_sc[g]);
+            else         imix_store_u16_le(p1 + (r * ng + g) * 2ull, t_sc[g]);
+          }
+          if (pair_gu) {
+            uint64_t j = r >> 1, half = r & 1ull, n_st = K / 256ull;
+            for (uint64_t t = 0ull; t < n_st; t++) {
+              uint8_t* q2_dst = p0 + (j * n_st + t) * 128ull + half * 64ull;
+              uint8_t* qm_dst = p2 + (j * n_st + t) * 32ull  + half * 16ull;
+              for (uint64_t b = 0ull; b < 4ull; b++) {
+                imix_pack64_q2(t_code + t * 256ull + b * 64ull, q2_dst + b * 16ull);
+                imix_pack64_q25h_qm(t_zone + t * 128ull + b * 32ull, qm_dst + b * 4ull);
+              }
+            }
+          } else {
+            uint8_t* q2_row = p0 + r * (K / 4ull);
+            uint8_t* qm_row = p2 + r * (K / 16ull);
+            for (uint64_t b = 0ull; b < K / 64ull; b++) {
+              imix_pack64_q2(t_code + b * 64ull, q2_row + b * 16ull);
+              imix_pack64_q25h_qm(t_zone + b * 32ull, qm_row + b * 4ull);
+            }
+          }
+        }
+
+        if (out_stats) {
+          if (spec->hadamard_blk > 0u) (void)euq_fwht_inverse(t_dq, K, spec->hadamard_blk, spec->rht_seed);
+          for (uint64_t k = 0ull; k < K; k++) {
+            double wt = (double)wr[k];
+            double wh = (double)t_dq[k] / (double)s_vec[k];
+            double e  = wt - wh;
+            double dj = act_rms ? ((double)act_rms[k] * (double)act_rms[k]) : 1.0;
+            w_sig  += dj * wt * wt;
+            w_hat2 += dj * wh * wh;
+            w_dot  += dj * wt * wh;
+            w_err  += dj * e * e;
+            u_sig  += wt * wt;
+            u_hat2 += wh * wh;
+            u_dot  += wt * wh;
+            u_err  += e * e;
+          }
+        }
+      }
+    }
+    free(t_row); free(t_dq); free(t_code); free(t_zone); free(t_sc);
+  }
+  if (row_err) {
+    free(s_vec); free(u_vec); free(row_buf); free(dq_buf);
+    free(code_buf); free(zone_buf); free(sc_h16); free(W_mat);
+    return -1;
+  }
+#else
+  (void)row_err;
   for (uint64_t r = 0ull; r < N; r++) {
     const float* wr = W_f32 + (size_t)r * (size_t)K;
     for (uint64_t k = 0ull; k < K; k++) row_buf[k] = wr[k] * s_vec[k];
@@ -1700,6 +1864,7 @@ int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
       }
     }
   }
+#endif
 
   if (out_stats) {
     out_stats->chosen_alpha       = alpha;
@@ -2648,9 +2813,6 @@ int euq_imix_batch_quant_dequant_3d(const float* W_f32, uint64_t E, uint64_t N, 
 
 struct EuqLlmEukcWriter {
   euq_writer_t wr;
-  uint8_t**    blobs;
-  size_t       n_blobs;
-  size_t       cap_blobs;
 };
 
 EuqLlmEukcWriter* euq_llm_eukc_begin(const char* model_name, const char* recipe_name,
@@ -2678,17 +2840,6 @@ int euq_llm_eukc_add_tensor(EuqLlmEukcWriter* w, const char* name, uint64_t N, u
     return -1;
   }
 
-  if (w->n_blobs == w->cap_blobs) {
-    size_t ncap = w->cap_blobs ? (w->cap_blobs * 2u) : 64u;
-    uint8_t** nb = (uint8_t**)realloc(w->blobs, ncap * sizeof(uint8_t*));
-    if (!nb) return -1;
-    w->blobs = nb;
-    w->cap_blobs = ncap;
-  }
-  uint8_t* copy = (uint8_t*)malloc((size_t)lay.total_bytes);
-  if (!copy) return -1;
-  memcpy(copy, packed_buf, (size_t)lay.total_bytes);
-
   euq_tensor_desc_t d;
   memset(&d, 0, sizeof d);
   snprintf(d.name, sizeof d.name, "%s", name);
@@ -2712,15 +2863,10 @@ int euq_llm_eukc_add_tensor(EuqLlmEukcWriter* w, const char* name, uint64_t N, u
   const void* planes[EUQ_MAX_PLANES] = {0};
   uint64_t    psizes[EUQ_MAX_PLANES] = {0};
   for (uint32_t p = 0u; p < lay.n_planes; p++) {
-    planes[p] = copy + lay.plane_off[p];
+    planes[p] = packed_buf + lay.plane_off[p];
     psizes[p] = lay.plane_bytes[p];
   }
-  if (euq_writer_add_tensor(&w->wr, &d, planes, psizes) != 0) {
-    free(copy);
-    return -1;
-  }
-  w->blobs[w->n_blobs++] = copy;
-  return 0;
+  return euq_writer_add_tensor(&w->wr, &d, planes, psizes);
 }
 
 int euq_llm_eukc_finalize(EuqLlmEukcWriter* w, const char* out_path,
@@ -2745,7 +2891,5 @@ int euq_llm_eukc_finalize(EuqLlmEukcWriter* w, const char* out_path,
 void euq_llm_eukc_free(EuqLlmEukcWriter* w) {
   if (!w) return;
   euq_writer_free(&w->wr);
-  for (size_t i = 0u; i < w->n_blobs; i++) free(w->blobs[i]);
-  free(w->blobs);
   free(w);
 }

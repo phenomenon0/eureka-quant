@@ -43,6 +43,8 @@
 
 #ifdef __ARM_FEATURE_CRC32
 #  include <arm_acle.h>
+#elif defined(__SSE4_2__) || (defined(_MSC_VER) && defined(__AVX__))
+#  include <nmmintrin.h>
 #endif
 
 #ifdef __cplusplus
@@ -378,6 +380,32 @@ static inline uint32_t euq_crc32c(uint32_t crc, const void *data, size_t len) {
   }
   while (len > 0u) {
     crc = __crc32cb(crc, *p++);
+    len--;
+  }
+#elif (defined(__SSE4_2__) || (defined(_MSC_VER) && defined(__AVX__))) && (defined(__x86_64__) || defined(_M_X64))
+  uint64_t crc64 = (uint64_t)crc;
+  while (len >= 8u) {
+    uint64_t v = 0;
+    memcpy(&v, p, 8u);
+    crc64 = _mm_crc32_u64(crc64, v);
+    p += 8u;
+    len -= 8u;
+  }
+  crc = (uint32_t)crc64;
+  while (len > 0u) {
+    crc = _mm_crc32_u8(crc, *p++);
+    len--;
+  }
+#elif defined(__SSE4_2__) || (defined(_MSC_VER) && defined(__AVX__))
+  while (len >= 4u) {
+    uint32_t v = 0;
+    memcpy(&v, p, 4u);
+    crc = _mm_crc32_u32(crc, v);
+    p += 4u;
+    len -= 4u;
+  }
+  while (len > 0u) {
+    crc = _mm_crc32_u8(crc, *p++);
     len--;
   }
 #else
@@ -798,10 +826,13 @@ static inline int euq_open(euq_file_t *f, const char *path, uint32_t open_flags,
     if (err && err_cap) snprintf(err, err_cap, "fopen(%s) failed", path);
     return -1;
   }
-  fseek(fp, 0, SEEK_END);
-  long sz = ftell(fp);
-  fseek(fp, 0, SEEK_SET);
-  if (sz < (long)sizeof(euq_header_t)) {
+  if (_fseeki64(fp, 0, SEEK_END) != 0) {
+    fclose(fp);
+    if (err && err_cap) snprintf(err, err_cap, "seek(%s) failed", path);
+    return -1;
+  }
+  int64_t sz = _ftelli64(fp);
+  if (sz < (int64_t)sizeof(euq_header_t) || (uint64_t)sz > (uint64_t)SIZE_MAX || _fseeki64(fp, 0, SEEK_SET) != 0) {
     fclose(fp);
     if (err && err_cap) snprintf(err, err_cap, "invalid eukc file size");
     return -1;

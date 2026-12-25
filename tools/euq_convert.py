@@ -549,7 +549,8 @@ class EuqConvertLib:
 
 EXCLUDE_PATH_SUBSTRS = (
     "vision", "visual", "audio", "image", "multimodal", "merger",
-    "embed", "lm_head", "norm", "per_layer", "router",
+    "embed", "lm_head", "norm", "per_layer", ".ple.", "router",
+    "hyper_connection",
 )
 
 
@@ -557,16 +558,20 @@ def is_quant_linear(name: str) -> bool:
     if ".layers." not in name:
         return False
     low = name.lower()
+    if low.startswith("mtp.") or ".mtp." in low:
+        return False
     if any(b in low for b in EXCLUDE_PATH_SUBSTRS):
         return False
     leaf = name.rsplit(".", 1)[-1]
-    return leaf not in ("gate", "router")
+    return leaf not in ("gate", "router", "shared_expert_gate", "in_proj_a", "in_proj_b")
 
 
 def is_quant_fused_experts(name: str, mod: nn.Module) -> bool:
     if ".layers." not in name:
         return False
     low = name.lower()
+    if low.startswith("mtp.") or ".mtp." in low:
+        return False
     if any(b in low for b in EXCLUDE_PATH_SUBSTRS):
         return False
     gu = getattr(mod, "gate_up_proj", None)
@@ -612,7 +617,7 @@ def resolve_or_build_lib(lib_arg: str | None) -> str:
         return lib_arg
     repo_root = Path(__file__).resolve().parent.parent
     out_dir = Path(tempfile.gettempdir()) / "euq-convert-lib"
-    ext = "dylib" if sys.platform == "darwin" else "so"
+    ext = "dll" if sys.platform == "win32" else ("dylib" if sys.platform == "darwin" else "so")
     lib_path = out_dir / f"libeuq_imix.{ext}"
     subprocess.run(["make", "-C", str(repo_root), f"OUT={out_dir}", "lib-imix"], check=True)
     return str(lib_path)
@@ -757,10 +762,6 @@ def collect_imatrix_from_text(
     def make_exp_hook(name: str, mod: nn.Module):
         n_exp = int(mod.num_experts)
         k_gu, k_dn = int(mod.gate_up_proj.shape[-1]), int(mod.down_proj.shape[-1])
-        exp_gu_dev[name] = torch.zeros((n_exp, k_gu), device=device, dtype=torch.float32)
-        exp_dn_dev[name] = torch.zeros((n_exp, k_dn), device=device, dtype=torch.float32)
-        exp_gu_amax_dev[name] = torch.zeros((n_exp, k_gu), device=device, dtype=torch.float32)
-        exp_dn_amax_dev[name] = torch.zeros((n_exp, k_dn), device=device, dtype=torch.float32)
         exp_gu_ss[name] = torch.zeros((n_exp, k_gu), dtype=torch.float64)
         exp_dn_ss[name] = torch.zeros((n_exp, k_dn), dtype=torch.float64)
         exp_gu_amax[name] = np.zeros((n_exp, k_gu), dtype=np.float32)
@@ -769,18 +770,28 @@ def collect_imatrix_from_text(
 
         def hook(m_self, inputs):
             hidden_states, top_k_index = inputs[0], inputs[1]
+            if top_k_index.is_floating_point() and len(inputs) >= 3 and not inputs[2].is_floating_point():
+                top_k_index = inputs[2]
+            dev_e = hidden_states.device
+            if name not in exp_gu_dev:
+                exp_gu_dev[name] = torch.zeros((n_exp, k_gu), device=dev_e, dtype=torch.float32)
+                exp_dn_dev[name] = torch.zeros((n_exp, k_dn), device=dev_e, dtype=torch.float32)
+                exp_gu_amax_dev[name] = torch.zeros((n_exp, k_gu), device=dev_e, dtype=torch.float32)
+                exp_dn_amax_dev[name] = torch.zeros((n_exp, k_dn), device=dev_e, dtype=torch.float32)
             with torch.no_grad():
-                mask = F.one_hot(top_k_index, num_classes=n_exp + 1).permute(2, 1, 0)
+                mask = F.one_hot(top_k_index.long(), num_classes=n_exp + 1).permute(2, 1, 0)
                 cnt = mask[:n_exp].sum(dim=(-1, -2)).cpu().to(torch.int64)
                 exp_cnt[name] += cnt
                 hits = (cnt > 0).nonzero(as_tuple=False).flatten().tolist()
+                gu_w = m_self.gate_up_proj
                 for e in hits:
                     _, tok_idx = torch.where(mask[e])
                     xs = hidden_states[tok_idx]
                     xs_f = xs.to(torch.float32)
                     exp_gu_dev[name][e] += xs_f.square().sum(dim=0)
                     exp_gu_amax_dev[name][e] = torch.maximum(exp_gu_amax_dev[name][e], xs_f.abs().amax(dim=0))
-                    g, u = F.linear(xs, m_self.gate_up_proj[e]).chunk(2, dim=-1)
+                    w_e = gu_w[e] if gu_w.device == xs.device else gu_w[e].to(xs.device)
+                    g, u = F.linear(xs, w_e).chunk(2, dim=-1)
                     act = (m_self.act_fn(g) * u).to(torch.float32)
                     exp_dn_dev[name][e] += act.square().sum(dim=0)
                     exp_dn_amax_dev[name][e] = torch.maximum(exp_dn_amax_dev[name][e], act.abs().amax(dim=0))
@@ -791,11 +802,17 @@ def collect_imatrix_from_text(
 
     t0 = time.time()
     pref = list(prefix_ids) if prefix_ids else []
+    try:
+        inp_dev = model.get_input_embeddings().weight.device
+    except Exception:
+        inp_dev = device
+    if inp_dev.type == "meta":
+        inp_dev = device
     model.eval()
     with torch.inference_mode():
         for i in range(n_avail):
             chunk = pref + ids[i * seq_len : (i + 1) * seq_len]
-            inp = torch.tensor([chunk], dtype=torch.long, device=device)
+            inp = torch.tensor([chunk], dtype=torch.long, device=inp_dev)
             model(input_ids=inp, use_cache=False)
             for name, t_dev in lin_ss_dev.items():
                 tc = t_dev.detach().cpu().to(torch.float64).clone()
@@ -1228,11 +1245,36 @@ def main():
             }
         elif args.calib_file:
             prefix_ids = tokenizer.encode(args.calib_prefix, add_special_tokens=False) if args.calib_prefix else []
-            model.to(device)
+            dispatched = False
+            if device.type == "cuda":
+                vram_total = torch.cuda.get_device_properties(device).total_memory
+                est_bytes = total_params * 2
+                if est_bytes > int(vram_total * 0.85):
+                    from accelerate import dispatch_model, infer_auto_device_map
+                    from accelerate.hooks import remove_hook_from_submodules
+                    gpu_budget_gib = max(4, int((vram_total / (1 << 30)) * 0.80))
+                    no_split = list(getattr(model, "_no_split_modules", None) or [])
+                    dmap = infer_auto_device_map(
+                        model,
+                        max_memory={device.index or 0: f"{gpu_budget_gib}GiB", "cpu": "512GiB"},
+                        no_split_module_classes=no_split,
+                    )
+                    print(
+                        f"[euq-convert] Model BF16 ({est_bytes/(1<<30):.1f} GiB) > 85% VRAM "
+                        f"({vram_total/(1<<30):.1f} GiB); dispatching hybrid GPU({gpu_budget_gib}GiB)+CPU for calibration.",
+                        flush=True,
+                    )
+                    dispatch_model(model, device_map=dmap)
+                    dispatched = True
+            if not dispatched:
+                model.to(device)
             rms_map, camax_map, calib_meta = collect_imatrix_from_text(
                 model, tokenizer, args.calib_file, linears, fused_experts, device,
                 n_seqs=args.calib_seqs, seq_len=args.calib_seq_len, prefix_ids=prefix_ids,
             )
+            if dispatched:
+                from accelerate.hooks import remove_hook_from_submodules
+                remove_hook_from_submodules(model, recurse=True)
             model.to("cpu")
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -1385,9 +1427,14 @@ def main():
 
         # Step 2: Copy ALL exempt parameters (including any freshly folded RMSNorm weights!)
         exempt_keys: set[str] = set()
+        seen_exempt_ptrs: set[int] = set()
         for pname, param in model.named_parameters():
             if pname not in quant_param_names:
-                _record_export(pname, param.detach().cpu().clone())
+                t_ex = param.detach().cpu().contiguous()
+                if t_ex.data_ptr() in seen_exempt_ptrs:
+                    t_ex = t_ex.clone()
+                seen_exempt_ptrs.add(t_ex.data_ptr())
+                _record_export(pname, t_ex)
                 exempt_keys.add(pname)
 
         # Step 3: Quantize remaining non-grouped nn.Linear modules (freeing BF16 weight immediately)
@@ -1447,7 +1494,7 @@ def main():
         # (zero vLLM w1/w3 global-scale mismatch warnings!) and `{name}.{e}.down_proj.weight_*`.
         model_type = str(getattr(cfg, "model_type", "") or "").lower()
         unfuse_vllm_moe = is_stock and model_type in (
-            "olmoe", "mixtral", "qwen2_moe", "qwen3_moe", "deepseek_v2", "deepseek_v3",
+            "olmoe", "mixtral", "qwen2_moe", "qwen3_moe", "qwen4_moe", "deepseek_v2", "deepseek_v3",
         )
         for name, mod in fused_experts:
             n_exp = int(mod.num_experts)
@@ -1603,7 +1650,13 @@ def main():
             "re:.*\\.mlp\\.gate$",
             "re:.*\\.block_sparse_moe\\.gate$",
             "re:.*vision.*",
+            "re:.*visual.*",
             "re:.*audio.*",
+            "re:.*hyper_connection.*",
+            "re:^mtp\\..*",
+            "re:.*\\.ple\\..*",
+            "re:.*shared_expert_gate$",
+            "re:.*in_proj_[ab]$",
         ]
         input_act_cfg = (
             {
@@ -1789,9 +1842,14 @@ def main():
             quant_param_names.add(f"{name}.down_proj")
 
         exempt_tensors: dict[str, torch.Tensor] = {}
+        seen_exempt_ptrs: set[int] = set()
         for pname, param in model.named_parameters():
             if pname not in quant_param_names:
-                exempt_tensors[pname] = param.detach().cpu().clone().contiguous()
+                t_ex = param.detach().cpu().contiguous()
+                if t_ex.data_ptr() in seen_exempt_ptrs:
+                    t_ex = t_ex.clone()
+                seen_exempt_ptrs.add(t_ex.data_ptr())
+                exempt_tensors[pname] = t_ex
 
         chan_scales_out: dict[str, torch.Tensor] = {}
         sqnr_vals: list[float] = []

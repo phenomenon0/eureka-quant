@@ -48,6 +48,7 @@ Disjoint `train.txt` calibration (`32,768` tok), common held-out `validation.txt
 All `6` cartridges pass `5/5` surface coherence, `5/5` EOS, and `5/5` task checks (incl. `6/6` executed Python unit tests on prompt 5 & strict `108 loaves`) on **both** `plain_b1` and `dspark_tree5` (`ctx=4096`, `max_tokens=512`, balanced 5-prompt `160`-pos KL):
 - **`EUQ-iMix-BALANCED` (`12.48 GiB`, `13.46 / 13.85 GiB` exclusive PID VRAM):** `171.1` plain / `190.9` Tree-5 tok/s, `160`-pos KL `0.03064` (best overall), `94.38%` Top-1.
 - **`EUQ-iMix-TURBO` (`10.86 GiB`, `H4`/`LM4`/`Q3H`/`Q25H`):** **`181.9 tok/s` plain (`1.68x` vs `SQ-20` `108.2`) / `212.8 tok/s` Tree-5 (`1.69x` vs `126.2`)**, `160`-pos KL `0.04587` (`-6.4%` vs uncalibrated `TURBO`, `p99` `-23.7%`, `95.62%` Top-1). Exclusive PID VRAM is `11.84 GiB` plain (`< 12.0 GiB` @ `ctx=4096`; `11.78 GiB` @ `ctx=2048`) and `12.22 GiB` with `+DSpark` (`> 12.0 GiB`; `12.13 GiB` @ `ctx=2048`).
+- **Live End-to-End Desktop Serving (`eureka-engine` + Bend App 112-Case 0-OOM Corpus, RTX 3090):** `Inkling-2-Mini-EUQ-iMix-{TURBO,BALANCED}.eukc` verified live at up to **`296.4 tok/s`** (`115–296.4 tok/s` across prompts with exact `1,580`-token needle recall and `0` OOM, alongside `Inkling-2-Mini-SQ-10.strata` at `214.5 tok/s`).
 - *(Separate Apple M3 Ultra Metal 4.1 **synthetic cold-DRAM** micro-suite receipts live in [`docs/BENCHMARK_LEDGER.md`](docs/BENCHMARK_LEDGER.md): `75.46` wall / `84.17` GPU tok/s B=1 for `M3U-PEAK` and `715–751 GB/s` `Q8_SPLIT`; real-weight M3 Ultra inference remains queued.)*
 
 ---
@@ -70,6 +71,9 @@ All builds target scratch directories outside the source tree (`OUT=/tmp/eureka-
 ```bash
 # 1. Build compiled C11 libeuq_imix shared library + GCC -Werror & Clang ASan/UBSan (62/62)
 make OUT=/tmp/eureka-quant-build lib-imix test-gcc test-asan
+
+# 1b. (CUDA) Build native `.eukc v1` CUDA runtime C-ABI library (`libeuq_cuda_rt.so`)
+make OUT=/tmp/eureka-quant-build lib-cuda-rt
 
 # 2. Verify standalone Lean v4.37.1 proofs (81 algebraic/bit-packing/layout theorems, 0 Mathlib)
 make OUT=/tmp/eureka-quant-build test-lean
@@ -95,8 +99,8 @@ For cloud conversion with tested dependency ranges and GPU/host-RAM preflight, o
 ## Repository Map & Documentation
 
 - [`include/`](include/) & [`src/`](src/): Zero-dependency C11 `.eukc v1` container, `EUQ-iMix` / `EUQ-NVFP4` (`euq_imix.{h,c}`), hardware planner & knapsack (`euq_planner.{h,c}`), `EUQ-LLM`/`DiT`/`MM`, `euq-cli`, and `euq-inkling-repack`.
-- [`tools/`](tools/) & [`notebooks/`](notebooks/): `tools/euq_graph.py` (shared RMSNorm folding & fusion-group planner), `tools/euq_convert.py` (HF exporter with O(1)-RAM disk `--verify`), `tools/bench_bf16_models.py`, and `notebooks/euq_convert_colab.ipynb`.
-- [`kernels/`](kernels/): Hand-tuned hardware kernels for CUDA (`kernels/cuda/`), Apple Metal 3/4.1 (`kernels/metal/`), Vulkan SPIR-V (`kernels/vulkan/`), and WebGPU WGSL (`kernels/webgpu/`).
+- [`tools/`](tools/) & [`notebooks/`](notebooks/): `tools/euq_graph.py` (shared RMSNorm folding & fusion-group planner), `tools/euq_convert.py` (HF exporter with O(1)-RAM disk `--verify`), `tools/euq_runtime.py` (native CUDA `.eukc v1` ctypes runtime & HF loader), `tools/bench_bf16_models.py`, and `notebooks/euq_convert_colab.ipynb`.
+- [`kernels/`](kernels/): Hand-tuned hardware kernels for CUDA (`kernels/cuda/`, incl. `euq_cuda_rt.cu` C-ABI `.eukc v1` runtime), Apple Metal 3/4.1 (`kernels/metal/`), Vulkan SPIR-V (`kernels/vulkan/`), and WebGPU WGSL (`kernels/webgpu/`).
 - [`lean/`](lean/): Standalone Lean `v4.37.1` proof library (`EurekaQuant.{Hadamard,QuantBit,EuqCartridge,Audit}` — `81` machine-checked algebraic, bit-packing, and layout theorems).
 - [`tests/`](tests/): C11 / CUDA unit, sanitizer, parity, and tamper suites (`test_euq_llm.c`, `test_euq_imix.c`, `euq_dit_test.c`, `euq_mm_test.c`) plus standalone Python HF round-trip & audit regression suite (`test_euq_python_audit.py`).
 - [`docs/MULTI_MODEL_BF16_BENCHMARK.md`](docs/MULTI_MODEL_BF16_BENCHMARK.md): Post-audit v2.1 benchmark report (`Gemma-4-26B-A4B-it`, live `vLLM 0.15.0` `OLMoE-1B-7B`, native `Inkling-2-Mini`, and explicit missing-baseline caveats).
@@ -106,3 +110,11 @@ For cloud conversion with tested dependency ranges and GPU/host-RAM preflight, o
 - [`docs/BENCHMARK_LEDGER.md`](docs/BENCHMARK_LEDGER.md): Verbatim silicon receipts across RTX 3090, Apple M3 Ultra, B200, H100, and RTX PRO 6000.
 - [`docs/ANNOUNCEMENT_DRAFT.md`](docs/ANNOUNCEMENT_DRAFT.md): Internal research-preview release draft (draft-only).
 - [`docs/ROADMAP_AND_IDEAS.md`](docs/ROADMAP_AND_IDEAS.md): Active research roadmap, P1 external baselines, and runtime plugin tracks.
+
+---
+
+## Related OmenWorks Ecosystem
+
+- **[Eureka Engine](https://github.com/phenomenon0/eureka-engine)** ([omenworks.dev/eureka-engine](https://omenworks.dev/eureka-engine/)) — Public native C11/CUDA/Metal/Vulkan/HIP serving engine executing native `.eukc v1` cartridges (incl. live `Inkling-2-Mini` up to `296.4 tok/s`).
+- **[Effortless Eureka](https://github.com/phenomenon0/effortless-eureka)** *(private)* — Proof-carrying multi-backend compiler (`247` Lean `v4.37.1` theorems across 10 hardware backends, incl. `.eukc v1` container invariants).
+- **[OmenWorks](https://omenworks.dev/)** — Project portal, benchmarks, and downloads.
