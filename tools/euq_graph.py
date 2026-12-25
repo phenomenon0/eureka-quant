@@ -22,10 +22,121 @@ import torch.nn as nn
 MIN_CALIB_OBS = 1
 MIN_FUSED_EXPERT_CALIB_OBS = 32
 
+EXCLUDE_PATH_SUBSTRS = (
+    "vision", "visual", "audio", "image", "multimodal", "merger",
+    "embed", "lm_head", "norm", "per_layer", ".ple.", "router",
+    "hyper_connection",
+)
+
+EXCLUDE_LEAF_NAMES = (
+    "gate", "router", "shared_expert_gate", "in_proj_a", "in_proj_b",
+)
+
 _MOE_EXPERT_LINEAR_RE = re.compile(
     r"(?:\.experts\.\d+\.(?:gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)|"
     r"\.block_sparse_moe\.experts\.\d+\.[A-Za-z0-9_]+)$"
 )
+
+
+def is_quant_linear(name: str) -> bool:
+    """Single authoritative linear-layer quantization eligibility filter shared
+    by `bench_bf16_models.py`, `euq_convert.py`, and `compressed-tensors` export."""
+    if ".layers." not in name:
+        return False
+    low = name.lower()
+    if low.startswith("mtp.") or ".mtp." in low:
+        return False
+    if any(b in low for b in EXCLUDE_PATH_SUBSTRS):
+        return False
+    leaf = name.rsplit(".", 1)[-1]
+    return leaf not in EXCLUDE_LEAF_NAMES
+
+
+def is_quant_fused_experts(name: str, mod: nn.Module) -> bool:
+    """Single authoritative fused 3D MoE expert-block eligibility filter."""
+    if ".layers." not in name:
+        return False
+    low = name.lower()
+    if low.startswith("mtp.") or ".mtp." in low:
+        return False
+    if any(b in low for b in EXCLUDE_PATH_SUBSTRS):
+        return False
+    gu = getattr(mod, "gate_up_proj", None)
+    dn = getattr(mod, "down_proj", None)
+    return (
+        isinstance(gu, nn.Parameter) and gu.ndim == 3
+        and isinstance(dn, nn.Parameter) and dn.ndim == 3
+        and hasattr(mod, "act_fn") and hasattr(mod, "num_experts")
+    )
+
+
+def discover_quant_targets(
+    model: nn.Module,
+) -> tuple[list[tuple[str, nn.Linear]], list[tuple[str, nn.Module]]]:
+    """Discovers `(linear_targets, fused_expert_targets)` using the unified
+    eligibility rules so benchmark and exporter never diverge."""
+    linears: list[tuple[str, nn.Linear]] = []
+    fused_experts: list[tuple[str, nn.Module]] = []
+    for name, mod in model.named_modules():
+        if isinstance(mod, nn.Linear) and is_quant_linear(name):
+            linears.append((name, mod))
+        elif is_quant_fused_experts(name, mod):
+            fused_experts.append((name, mod))
+    return linears, fused_experts
+
+
+def _matches_ct_ignore_entry(name: str, entry: str) -> bool:
+    if entry.startswith("re:"):
+        return re.search(entry[3:], name, flags=re.IGNORECASE) is not None
+    return name == entry or name.endswith("." + entry)
+
+
+def build_compressed_tensors_ignore_list(
+    excluded_linear_names: list[str] | None = None,
+    included_linear_names: list[str] | None = None,
+) -> list[str]:
+    """Canonical `compressed-tensors` `ignore` list synchronized 1:1 with
+    `EXCLUDE_PATH_SUBSTRS`, `mtp` paths, and `EXCLUDE_LEAF_NAMES`.
+
+    When `excluded_linear_names` is provided, any non-quantized `nn.Linear` not
+    already matched by the canonical regexes is appended explicitly so the
+    serialized `config.json` never disagrees with `discover_quant_targets()`.
+    When `included_linear_names` is provided, fails closed if any quantized
+    linear accidentally matches an ignore pattern.
+    """
+    ignore_list = [
+        "lm_head",
+        "re:.*embed.*",
+        "re:.*norm.*",
+        "re:.*router.*",
+        "re:.*\\.mlp\\.gate$",
+        "re:.*\\.block_sparse_moe\\.gate$",
+        "re:.*vision.*",
+        "re:.*visual.*",
+        "re:.*audio.*",
+        "re:.*image.*",
+        "re:.*multimodal.*",
+        "re:.*merger.*",
+        "re:.*per_layer.*",
+        "re:.*\\.ple\\..*",
+        "re:.*hyper_connection.*",
+        "re:^mtp\\..*",
+        "re:.*\\.mtp\\..*",
+        "re:.*shared_expert_gate$",
+        "re:.*in_proj_[ab]$",
+    ]
+    if excluded_linear_names:
+        for name in sorted(excluded_linear_names):
+            if not any(_matches_ct_ignore_entry(name, pat) for pat in ignore_list):
+                ignore_list.append(name)
+    if included_linear_names:
+        for name in included_linear_names:
+            for pat in ignore_list:
+                if _matches_ct_ignore_entry(name, pat):
+                    raise RuntimeError(
+                        f"Quantized linear '{name}' unexpectedly matches compressed-tensors ignore entry '{pat}'"
+                    )
+    return ignore_list
 
 
 def is_moe_expert_linear_name(name: str) -> bool:

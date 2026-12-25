@@ -53,319 +53,40 @@ import transformers
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import euq_graph
+import euq_common
+from euq_common import (
+    EUQ_BATCH_EUQ_IMIX_LM4,
+    EUQ_BATCH_EUQ_IMIX_Q25H,
+    EUQ_BATCH_EUQ_IMIX_Q3H,
+    EUQ_BATCH_EUQ_LM4,
+    EUQ_BATCH_EUQ_NVFP4_PLUS,
+    EUQ_BATCH_EUQ_NVFP4_STOCK,
+    EUQ_BATCH_NVFP4_46,
+    EUQ_BATCH_NVFP4_RTN,
+    EUQ_LLM_RHT_SEED,
+    EUQ_NVFP4_EUQ_PLUS,
+    EUQ_NVFP4_FOUR_OVER_SIX,
+    EUQ_NVFP4_STOCK_RTN,
+    EuqBatchOpts,
+    EuqBatchResult,
+    EuqLib,
+    EuqNvfp4Matrix,
+    EuqNvfp4Opts,
+    empty_device_cache,
+    normalize_moe_routing_args,
+    resolve_model_dir_for_loading,
+)
+from euq_graph import (
+    EXCLUDE_PATH_SUBSTRS,
+    discover_quant_targets,
+    is_quant_fused_experts as is_quant_fused_experts_name,
+    is_quant_linear as is_quant_linear_name,
+)
 
 try:
     from transformers import AutoModelForImageTextToText
 except ImportError:
     AutoModelForImageTextToText = None
-
-
-# ============================================================================
-# C11 `libeuq_imix.so` ctypes Bindings
-# ============================================================================
-
-EUQ_BATCH_NVFP4_RTN = 0
-EUQ_BATCH_NVFP4_46 = 1
-EUQ_BATCH_EUQ_NVFP4_PLUS = 2
-EUQ_BATCH_EUQ_LM4 = 3
-EUQ_BATCH_EUQ_IMIX_LM4 = 4
-EUQ_BATCH_EUQ_IMIX_Q3H = 5
-EUQ_BATCH_EUQ_IMIX_Q25H = 6
-EUQ_BATCH_EUQ_NVFP4_STOCK = 7
-
-EUQ_NVFP4_STOCK_RTN = 0
-EUQ_NVFP4_FOUR_OVER_SIX = 1
-EUQ_NVFP4_EUQ_PLUS = 2
-
-EUQ_LLM_RHT_SEED = 0  # 0 => C11 resolves canonical EUQ_LLM_RHT_SEED from include/euq_llm.h
-
-
-class EuqBatchOpts(ctypes.Structure):
-    _fields_ = [
-        ("codec", ctypes.c_int),
-        ("hadamard_blk", ctypes.c_uint32),
-        ("rht_seed", ctypes.c_uint32),
-        ("w4a4_mode", ctypes.c_int),
-        ("return_rotated", ctypes.c_int),
-        ("alpha_override", ctypes.c_float),
-        ("s_min", ctypes.c_float),
-        ("s_max", ctypes.c_float),
-        ("cd_iters", ctypes.c_int),
-        ("u_ridge", ctypes.c_float),
-        ("n_threads", ctypes.c_int),
-        ("global_scale_override", ctypes.c_float),
-    ]
-
-
-class EuqBatchResult(ctypes.Structure):
-    _fields_ = [
-        ("padded_k", ctypes.c_uint64),
-        ("hadamard_blk", ctypes.c_uint32),
-        ("rht_seed", ctypes.c_uint32),
-        ("global_scale", ctypes.c_float),
-        ("chosen_alpha", ctypes.c_float),
-        ("effective_bpw", ctypes.c_double),
-        ("weighted_sqnr_db", ctypes.c_double),
-        ("unweighted_sqnr_db", ctypes.c_double),
-    ]
-
-
-class EuqNvfp4Opts(ctypes.Structure):
-    _fields_ = [
-        ("mode", ctypes.c_int),
-        ("hadamard_blk", ctypes.c_uint32),
-        ("rht_seed", ctypes.c_uint32),
-        ("w4a4_mode", ctypes.c_int),
-        ("alpha_override", ctypes.c_float),
-        ("s_min", ctypes.c_float),
-        ("s_max", ctypes.c_float),
-        ("cd_iters", ctypes.c_int),
-        ("u_ridge", ctypes.c_float),
-        ("global_scale_override", ctypes.c_float),
-        ("orig_k", ctypes.c_uint64),
-    ]
-
-
-class EuqNvfp4Matrix(ctypes.Structure):
-    _fields_ = [
-        ("N", ctypes.c_uint64),
-        ("K", ctypes.c_uint64),
-        ("mode", ctypes.c_uint32),
-        ("hadamard_blk", ctypes.c_uint32),
-        ("rht_seed", ctypes.c_uint32),
-        ("global_scale", ctypes.c_float),
-        ("chosen_alpha", ctypes.c_float),
-        ("effective_bpw", ctypes.c_double),
-        ("qs", ctypes.POINTER(ctypes.c_uint8)),
-        ("scales", ctypes.POINTER(ctypes.c_uint8)),
-        ("chan_scale", ctypes.POINTER(ctypes.c_float)),
-    ]
-
-
-class EuqLib:
-    def __init__(self, lib_path: str):
-        self.path = lib_path
-        lib = ctypes.CDLL(lib_path)
-        self.lib = lib
-
-        lib.euq_e4m3fn_u_to_f32.argtypes = [ctypes.c_uint8]
-        lib.euq_e4m3fn_u_to_f32.restype = ctypes.c_float
-
-        lib.euq_f32_to_e4m3fn_u.argtypes = [ctypes.c_float]
-        lib.euq_f32_to_e4m3fn_u.restype = ctypes.c_uint8
-
-        lib.euq_batch_opts_default.argtypes = [ctypes.c_int, ctypes.POINTER(EuqBatchOpts)]
-        lib.euq_batch_opts_default.restype = None
-
-        lib.euq_batch_padded_k.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_uint64]
-        lib.euq_batch_padded_k.restype = ctypes.c_uint64
-
-        lib.euq_imix_fill_rht_signs.argtypes = [
-            ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)
-        ]
-        lib.euq_imix_fill_rht_signs.restype = ctypes.c_int
-
-        lib.euq_imix_fill_wht_matrix.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)]
-        lib.euq_imix_fill_wht_matrix.restype = ctypes.c_int
-
-        lib.euq_imix_batch_quant_dequant.argtypes = [
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.c_uint64,
-            ctypes.c_uint64,
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.POINTER(EuqBatchOpts),
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.POINTER(EuqBatchResult),
-        ]
-        lib.euq_imix_batch_quant_dequant.restype = ctypes.c_int
-
-        lib.euq_imix_batch_quant_dequant_3d.argtypes = [
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.c_uint64,
-            ctypes.c_uint64,
-            ctypes.c_uint64,
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.POINTER(EuqBatchOpts),
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.POINTER(EuqBatchResult),
-        ]
-        lib.euq_imix_batch_quant_dequant_3d.restype = ctypes.c_int
-
-        lib.euq_nvfp4_opts_default.argtypes = [ctypes.c_int, ctypes.POINTER(EuqNvfp4Opts)]
-        lib.euq_nvfp4_opts_default.restype = None
-
-        lib.euq_nvfp4_quantize.argtypes = [
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.c_uint64,
-            ctypes.c_uint64,
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.POINTER(EuqNvfp4Opts),
-            ctypes.POINTER(EuqNvfp4Matrix),
-        ]
-        lib.euq_nvfp4_quantize.restype = ctypes.c_int
-
-        lib.euq_nvfp4_dequant.argtypes = [
-            ctypes.POINTER(EuqNvfp4Matrix),
-            ctypes.POINTER(ctypes.c_float),
-        ]
-        lib.euq_nvfp4_dequant.restype = ctypes.c_int
-
-        lib.euq_nvfp4_matmul_w4a4.argtypes = [
-            ctypes.POINTER(EuqNvfp4Matrix),
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.c_uint64,
-            ctypes.POINTER(ctypes.c_float),
-        ]
-        lib.euq_nvfp4_matmul_w4a4.restype = ctypes.c_int
-
-        lib.euq_nvfp4_free.argtypes = [ctypes.POINTER(EuqNvfp4Matrix)]
-        lib.euq_nvfp4_free.restype = None
-
-        self.e4m3_lut = np.array(
-            [float(lib.euq_e4m3fn_u_to_f32(b)) for b in range(127)], dtype=np.float32
-        )
-
-    def rht_signs(self, k: int, seed: int = EUQ_LLM_RHT_SEED) -> np.ndarray:
-        arr = np.empty(k, dtype=np.float32)
-        rc = self.lib.euq_imix_fill_rht_signs(
-            ctypes.c_uint64(k),
-            ctypes.c_uint32(seed),
-            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        )
-        if rc != 0:
-            raise RuntimeError(f"euq_imix_fill_rht_signs failed (k={k})")
-        return arr
-
-    def wht_matrix(self, b: int) -> np.ndarray:
-        arr = np.empty((b, b), dtype=np.float32)
-        rc = self.lib.euq_imix_fill_wht_matrix(
-            ctypes.c_uint32(b),
-            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        )
-        if rc != 0:
-            raise RuntimeError(f"euq_imix_fill_wht_matrix failed (b={b})")
-        return arr
-
-    def batch_quant_dequant(
-        self,
-        w_f32: np.ndarray,
-        act_rms: np.ndarray | None,
-        codec: int,
-        *,
-        hadamard_blk: int = 0,
-        w4a4_mode: int = 0,
-        return_rotated: int = 0,
-        cd_iters: int = -1,
-        u_ridge: float = 0.05,
-        n_threads: int = 0,
-        alpha_override: float = -1.0,
-        global_scale_override: float = 0.0,
-    ):
-        assert w_f32.ndim == 2 and w_f32.dtype == np.float32
-        w_c = np.ascontiguousarray(w_f32, dtype=np.float32)
-        n, k = w_c.shape
-
-        opts = EuqBatchOpts()
-        self.lib.euq_batch_opts_default(codec, ctypes.byref(opts))
-        if hadamard_blk > 0:
-            opts.hadamard_blk = hadamard_blk
-        opts.w4a4_mode = int(w4a4_mode)
-        opts.return_rotated = int(return_rotated)
-        opts.alpha_override = float(alpha_override)
-        if cd_iters >= 0:
-            opts.cd_iters = int(cd_iters)
-        opts.u_ridge = float(u_ridge)
-        opts.n_threads = int(n_threads)
-        opts.global_scale_override = float(global_scale_override)
-
-        k_pad = int(self.lib.euq_batch_padded_k(codec, opts.hadamard_blk, k))
-        out_cols = k_pad if return_rotated else k
-        w_out = np.empty((n, out_cols), dtype=np.float32)
-        s_out = np.empty(out_cols, dtype=np.float32)
-        res = EuqBatchResult()
-
-        rms_ptr = None
-        rms_c = None
-        if act_rms is not None:
-            rms_c = np.ascontiguousarray(act_rms, dtype=np.float32)
-            assert rms_c.shape == (k,)
-            rms_ptr = rms_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-
-        rc = self.lib.euq_imix_batch_quant_dequant(
-            w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            ctypes.c_uint64(n),
-            ctypes.c_uint64(k),
-            rms_ptr,
-            ctypes.byref(opts),
-            w_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            s_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            ctypes.byref(res),
-        )
-        if rc != 0:
-            raise RuntimeError(f"euq_imix_batch_quant_dequant failed (codec={codec}, shape=({n},{k}))")
-        return w_out, s_out, res
-
-    def batch_quant_dequant_3d(
-        self,
-        w_f32: np.ndarray,
-        act_rms: np.ndarray | None,
-        codec: int,
-        *,
-        hadamard_blk: int = 0,
-        w4a4_mode: int = 0,
-        return_rotated: int = 0,
-        cd_iters: int = -1,
-        u_ridge: float = 0.05,
-        n_threads: int = 0,
-        alpha_override: float = -1.0,
-        global_scale_override: float = 0.0,
-    ):
-        assert w_f32.ndim == 3 and w_f32.dtype == np.float32
-        w_c = np.ascontiguousarray(w_f32, dtype=np.float32)
-        e_cnt, n, k = w_c.shape
-
-        opts = EuqBatchOpts()
-        self.lib.euq_batch_opts_default(codec, ctypes.byref(opts))
-        if hadamard_blk > 0:
-            opts.hadamard_blk = hadamard_blk
-        opts.w4a4_mode = int(w4a4_mode)
-        opts.return_rotated = int(return_rotated)
-        opts.alpha_override = float(alpha_override)
-        if cd_iters >= 0:
-            opts.cd_iters = int(cd_iters)
-        opts.u_ridge = float(u_ridge)
-        opts.n_threads = int(n_threads)
-        opts.global_scale_override = float(global_scale_override)
-
-        k_pad = int(self.lib.euq_batch_padded_k(codec, opts.hadamard_blk, k))
-        out_cols = k_pad if return_rotated else k
-        w_out = np.empty((e_cnt, n, out_cols), dtype=np.float32)
-        s_out = np.empty((e_cnt, out_cols), dtype=np.float32)
-        res_arr = (EuqBatchResult * e_cnt)()
-
-        rms_ptr = None
-        rms_c = None
-        if act_rms is not None:
-            rms_c = np.ascontiguousarray(act_rms, dtype=np.float32)
-            assert rms_c.shape == (e_cnt, k)
-            rms_ptr = rms_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-
-        rc = self.lib.euq_imix_batch_quant_dequant_3d(
-            w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            ctypes.c_uint64(e_cnt),
-            ctypes.c_uint64(n),
-            ctypes.c_uint64(k),
-            rms_ptr,
-            ctypes.byref(opts),
-            w_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            s_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            res_arr,
-        )
-        if rc != 0:
-            raise RuntimeError(f"euq_imix_batch_quant_dequant_3d failed (codec={codec}, shape=({e_cnt},{n},{k}))")
-        return w_out, s_out, res_arr
 
 
 # ============================================================================
@@ -813,65 +534,6 @@ def run_w4a4_self_test(euq: EuqLib, device: torch.device) -> dict:
 
 
 # ============================================================================
-# Target Discovery (nn.Linear + Fused 3D MoE Experts, Language Model Only)
-# ============================================================================
-
-EXCLUDE_PATH_SUBSTRS = (
-    "vision", "visual", "audio", "image", "multimodal", "merger",
-    "embed", "lm_head", "norm", "per_layer", "router",
-)
-
-
-def empty_device_cache(device: torch.device):
-    if device.type == "cuda" and torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    elif device.type == "mps" and hasattr(torch, "mps"):
-        torch.mps.empty_cache()
-
-
-def is_quant_linear_name(name: str) -> bool:
-    if ".layers." not in name:
-        return False
-    low = name.lower()
-    for bad in EXCLUDE_PATH_SUBSTRS:
-        if bad in low:
-            return False
-    leaf = name.rsplit(".", 1)[-1]
-    # Exclude MoE routers (`mlp.gate`, `block_sparse_moe.gate`, `router`)
-    if leaf in ("gate", "router"):
-        return False
-    return True
-
-
-def is_quant_fused_experts_name(name: str, mod: nn.Module) -> bool:
-    if ".layers." not in name:
-        return False
-    low = name.lower()
-    for bad in EXCLUDE_PATH_SUBSTRS:
-        if bad in low:
-            return False
-    gu = getattr(mod, "gate_up_proj", None)
-    dn = getattr(mod, "down_proj", None)
-    return (
-        isinstance(gu, nn.Parameter) and gu.ndim == 3 and
-        isinstance(dn, nn.Parameter) and dn.ndim == 3 and
-        hasattr(mod, "act_fn") and hasattr(mod, "num_experts")
-    )
-
-
-def discover_quant_targets(model: nn.Module):
-    """Returns (linear_targets, fused_expert_targets)."""
-    linears = []
-    fused_experts = []
-    for name, mod in model.named_modules():
-        if isinstance(mod, nn.Linear) and is_quant_linear_name(name):
-            linears.append((name, mod))
-        elif is_quant_fused_experts_name(name, mod):
-            fused_experts.append((name, mod))
-    return linears, fused_experts
-
-
-# ============================================================================
 # Low-RAM Pristine BF16 Disk Backup (Zero Extra Host RAM)
 # ============================================================================
 
@@ -935,211 +597,23 @@ def collect_imatrix(
     source_label: str = "wikitext-2-raw-v1/train.txt",
     collect_amax: bool = True,
 ) -> tuple[dict[str, np.ndarray], dict[str, float], dict]:
-    """Collects per-channel activation RMS sqrt(E[x_j^2]) and optional static
-    per-layer max |x| (for causal static W4A4 scaling) on a single text split."""
-    with open(txt_path, "r", encoding="utf-8") as f:
-        text = f.read()
-
-    # Encode only enough text for n_seqs * seq_len tokens (fast!)
-    char_budget = max(n_seqs * seq_len * 8, 512_000)
-    ids = tokenizer.encode(text[:char_budget], add_special_tokens=False)
-    while len(ids) < n_seqs * seq_len and char_budget < len(text):
-        char_budget = min(len(text), char_budget * 2)
-        ids = tokenizer.encode(text[:char_budget], add_special_tokens=False)
-    n_avail = min(n_seqs, len(ids) // seq_len)
-    if n_avail < 4:
-        raise RuntimeError(f"Insufficient calibration tokens in {txt_path}: got {len(ids)}")
-
-    # Accumulate per-sequence in device float32 (zero mid-forward MPS/CUDA syncs!)
-    # and flush once per sequence into CPU float64 for exact full-precision RMS.
-    lin_ss_dev: dict[str, torch.Tensor] = {}
-    lin_amax_dev: dict[str, torch.Tensor] = {}
-    lin_ss: dict[str, torch.Tensor] = {}
-    lin_amax: dict[str, float] = {}
-    lin_cnt: dict[str, int] = {}
-    hooks = []
-
-    def make_lin_hook(name: str):
-        def hook(_mod, inputs):
-            x = inputs[0]
-            if not isinstance(x, torch.Tensor) or x.numel() == 0:
-                return
-            x2 = x.detach().reshape(-1, x.shape[-1]).to(torch.float32)
-            ss = x2.square().sum(dim=0)
-            if name not in lin_ss_dev:
-                lin_ss_dev[name] = ss
-            else:
-                lin_ss_dev[name] += ss
-            if collect_amax:
-                am = x2.abs().max()
-                if name not in lin_amax_dev:
-                    lin_amax_dev[name] = am
-                else:
-                    lin_amax_dev[name] = torch.maximum(lin_amax_dev[name], am)
-            lin_cnt[name] = lin_cnt.get(name, 0) + int(x2.shape[0])
-        return hook
-
-    for name, mod in linears:
-        hooks.append(mod.register_forward_pre_hook(make_lin_hook(name)))
-
-    # Fused MoE experts (e.g., OLMoE, Gemma-4): capture per-expert input & post-act RMS + amax!
-    exp_gu_ss_dev: dict[str, torch.Tensor] = {}
-    exp_dn_ss_dev: dict[str, torch.Tensor] = {}
-    exp_gu_amax_dev: dict[str, torch.Tensor] = {}
-    exp_dn_amax_dev: dict[str, torch.Tensor] = {}
-    exp_gu_ss: dict[str, torch.Tensor] = {}
-    exp_gu_amax: dict[str, np.ndarray] = {}
-    exp_gu_cnt: dict[str, torch.Tensor] = {}
-    exp_dn_ss: dict[str, torch.Tensor] = {}
-    exp_dn_amax: dict[str, np.ndarray] = {}
-    exp_dn_cnt: dict[str, torch.Tensor] = {}
-
-    def make_exp_hook(name: str, mod: nn.Module):
-        n_exp = int(mod.num_experts)
-        k_gu = int(mod.gate_up_proj.shape[-1])
-        k_dn = int(mod.down_proj.shape[-1])
-        exp_gu_ss_dev[name] = torch.zeros((n_exp, k_gu), device=device, dtype=torch.float32)
-        exp_dn_ss_dev[name] = torch.zeros((n_exp, k_dn), device=device, dtype=torch.float32)
-        exp_gu_ss[name] = torch.zeros((n_exp, k_gu), dtype=torch.float64)
-        exp_gu_cnt[name] = torch.zeros(n_exp, dtype=torch.int64)
-        exp_dn_ss[name] = torch.zeros((n_exp, k_dn), dtype=torch.float64)
-        exp_dn_cnt[name] = torch.zeros(n_exp, dtype=torch.int64)
-        if collect_amax:
-            exp_gu_amax_dev[name] = torch.zeros((n_exp,), device=device, dtype=torch.float32)
-            exp_dn_amax_dev[name] = torch.zeros((n_exp,), device=device, dtype=torch.float32)
-            exp_gu_amax[name] = np.zeros((n_exp,), dtype=np.float32)
-            exp_dn_amax[name] = np.zeros((n_exp,), dtype=np.float32)
-
-        def hook(m_self, inputs):
-            hidden_states, top_k_index, _top_k_weights = inputs[0], inputs[1], inputs[2]
-            with torch.no_grad():
-                expert_mask = F.one_hot(top_k_index, num_classes=n_exp + 1).permute(2, 1, 0)
-                counts_dev = expert_mask[:n_exp].sum(dim=(-1, -2))
-                counts_cpu = counts_dev.cpu().to(torch.int64)
-                exp_gu_cnt[name] += counts_cpu
-                exp_dn_cnt[name] += counts_cpu
-                hits = (counts_cpu > 0).nonzero(as_tuple=False).flatten().tolist()
-                gu_acc = exp_gu_ss_dev[name]
-                dn_acc = exp_dn_ss_dev[name]
-                for e in hits:
-                    _, tok_idx = torch.where(expert_mask[e])
-                    xs = hidden_states[tok_idx]
-                    xs_f = xs.to(torch.float32)
-                    gu_acc[e] += xs_f.square().sum(dim=0)
-                    g, u = F.linear(xs, m_self.gate_up_proj[e]).chunk(2, dim=-1)
-                    act = (m_self.act_fn(g) * u).to(torch.float32)
-                    dn_acc[e] += act.square().sum(dim=0)
-                    if collect_amax:
-                        exp_gu_amax_dev[name][e] = torch.maximum(exp_gu_amax_dev[name][e], xs_f.abs().max())
-                        exp_dn_amax_dev[name][e] = torch.maximum(exp_dn_amax_dev[name][e], act.abs().max())
-        return hook
-
-    for name, mod in fused_experts:
-        hooks.append(mod.register_forward_pre_hook(make_exp_hook(name, mod)))
-
-    t0 = time.time()
-    pref = list(prefix_ids) if prefix_ids else []
-    model.eval()
-    with torch.inference_mode():
-        for i in range(n_avail):
-            chunk = pref + ids[i * seq_len : (i + 1) * seq_len]
-            inp = torch.tensor([chunk], dtype=torch.long, device=device)
-            model(input_ids=inp, use_cache=False)
-            for name, t_dev in lin_ss_dev.items():
-                t_cpu = t_dev.detach().cpu().to(torch.float64).clone()
-                if name not in lin_ss:
-                    lin_ss[name] = t_cpu
-                else:
-                    lin_ss[name] += t_cpu
-                t_dev.zero_()
-            if collect_amax:
-                for name, am_dev in lin_amax_dev.items():
-                    v = float(am_dev.item())
-                    if v > lin_amax.get(name, 0.0):
-                        lin_amax[name] = v
-                    am_dev.zero_()
-            for name in exp_gu_ss_dev:
-                exp_gu_ss[name] += exp_gu_ss_dev[name].cpu().to(torch.float64)
-                exp_gu_ss_dev[name].zero_()
-                exp_dn_ss[name] += exp_dn_ss_dev[name].cpu().to(torch.float64)
-                exp_dn_ss_dev[name].zero_()
-                if collect_amax:
-                    exp_gu_amax[name] = np.maximum(exp_gu_amax[name], exp_gu_amax_dev[name].cpu().numpy())
-                    exp_gu_amax_dev[name].zero_()
-                    exp_dn_amax[name] = np.maximum(exp_dn_amax[name], exp_dn_amax_dev[name].cpu().numpy())
-                    exp_dn_amax_dev[name].zero_()
-            if (i + 1) == n_avail or ((i + 1) % 16 == 0):
-                print(f"    [stats:{source_label}] {i + 1}/{n_avail} seqs ({time.time() - t0:.1f}s)", flush=True)
-
-    for h in hooks:
-        h.remove()
-    lin_ss_dev.clear()
-    lin_amax_dev.clear()
-    exp_gu_ss_dev.clear()
-    exp_dn_ss_dev.clear()
-    exp_gu_amax_dev.clear()
-    exp_dn_amax_dev.clear()
-
-    rms_map: dict[str, np.ndarray] = {}
-    amax_map: dict[str, float] = {}
-    cvs = []
-    max_ratios = []
-    for name, _ in linears:
-        if name in lin_ss and lin_cnt.get(name, 0) >= euq_graph.MIN_CALIB_OBS:
-            rms = torch.sqrt((lin_ss[name] / float(lin_cnt[name])).clamp(min=0.0)).to(torch.float32).cpu().numpy()
-            rms_map[name] = rms
-            if collect_amax and name in lin_amax:
-                amax_map[name] = float(lin_amax[name])
-            u = rms.astype(np.float64) ** 2
-            um = float(u.mean())
-            if um > 1e-24:
-                cvs.append(float(np.sqrt(max(0.0, float((u * u).mean()) - um * um)) / um))
-                max_ratios.append(float(rms.max() / math.sqrt(um)))
-
-    for name, mod in fused_experts:
-        n_exp = int(mod.num_experts)
-        gu_cnt_all = float(exp_gu_cnt[name].sum().item())
-        dn_cnt_all = float(exp_dn_cnt[name].sum().item())
-        gu_shared = torch.sqrt((exp_gu_ss[name].sum(dim=0) / max(1.0, gu_cnt_all)).clamp(min=0.0)).to(torch.float32).cpu().numpy()
-        dn_shared = torch.sqrt((exp_dn_ss[name].sum(dim=0) / max(1.0, dn_cnt_all)).clamp(min=0.0)).to(torch.float32).cpu().numpy()
-        gu_amax_shared = float(np.max(exp_gu_amax[name])) if (collect_amax and name in exp_gu_amax) else 0.0
-        dn_amax_shared = float(np.max(exp_dn_amax[name])) if (collect_amax and name in exp_dn_amax) else 0.0
-        for e in range(n_exp):
-            cg = int(exp_gu_cnt[name][e].item())
-            if cg >= euq_graph.MIN_FUSED_EXPERT_CALIB_OBS:
-                rg = torch.sqrt((exp_gu_ss[name][e] / float(cg)).clamp(min=0.0)).to(torch.float32).cpu().numpy()
-                ag = float(exp_gu_amax[name][e]) if collect_amax else 0.0
-            else:
-                rg = gu_shared
-                ag = gu_amax_shared
-            cd = int(exp_dn_cnt[name][e].item())
-            if cd >= euq_graph.MIN_FUSED_EXPERT_CALIB_OBS:
-                rd = torch.sqrt((exp_dn_ss[name][e] / float(cd)).clamp(min=0.0)).to(torch.float32).cpu().numpy()
-                ad = float(exp_dn_amax[name][e]) if collect_amax else 0.0
-            else:
-                rd = dn_shared
-                ad = dn_amax_shared
-            rms_map[f"{name}.gate_up_proj.{e}"] = rg
-            rms_map[f"{name}.down_proj.{e}"] = rd
-            if collect_amax:
-                amax_map[f"{name}.gate_up_proj.{e}"] = ag
-                amax_map[f"{name}.down_proj.{e}"] = ad
-
-    meta = {
-        "source": source_label,
-        "n_seqs": n_avail,
-        "seq_len": seq_len,
-        "prefix_len": len(pref),
-        "corpus_tokens": n_avail * seq_len,
-        "total_tokens": n_avail * seq_len,
-        "total_forward_positions": n_avail * (seq_len + len(pref)),
-        "n_recorded_tensors": len(rms_map),
-        "n_recorded_amax": len(amax_map),
-        "median_cv_d2": round(float(np.median(cvs)), 3) if cvs else 0.0,
-        "max_cv_d2": round(float(np.max(cvs)), 3) if cvs else 0.0,
-        "max_channel_over_rms": round(float(np.max(max_ratios)), 2) if max_ratios else 0.0,
-        "elapsed_s": round(time.time() - t0, 2),
-    }
+    """Thin wrapper over unified `euq_common.collect_imatrix` returning `(rms_map, amax_map, meta)`."""
+    rms_map, amax_map, _, meta = euq_common.collect_imatrix(
+        model,
+        tokenizer,
+        txt_path,
+        linears,
+        fused_experts,
+        device,
+        n_seqs=n_seqs,
+        seq_len=seq_len,
+        prefix_ids=prefix_ids,
+        source_label=source_label,
+        collect_amax=collect_amax,
+        collect_camax=False,
+        min_seqs=1,
+        log_progress=True,
+    )
     return rms_map, amax_map, meta
 
 
@@ -1271,7 +745,8 @@ class ModelQuantController:
             s_gu, s_dn = exp_s_inv[name]
 
             def make_ef(m_ref=mod, _name=name, _sgu=s_gu, _sdn=s_dn):
-                def calib_fwd(hidden_states, top_k_index, top_k_weights):
+                def calib_fwd(hidden_states, arg1, arg2):
+                    top_k_index, top_k_weights = normalize_moe_routing_args(arg1, arg2)
                     final_hs = torch.zeros_like(hidden_states)
                     with torch.no_grad():
                         mask = F.one_hot(top_k_index, num_classes=m_ref.num_experts + 1).permute(2, 1, 0)
@@ -1683,7 +1158,8 @@ class ModelQuantController:
                     m_ref=mod, _act_mode=act_mode, _sgu=s_inv_gu, _sdn=s_inv_dn,
                     _h16=use_h16, _gsgu=gs_gu_list, _gsdn=gs_dn_list,
                 ):
-                    def w4a4_forward(hidden_states, top_k_index, top_k_weights):
+                    def w4a4_forward(hidden_states, arg1, arg2):
+                        top_k_index, top_k_weights = normalize_moe_routing_args(arg1, arg2)
                         final_hidden_states = torch.zeros_like(hidden_states)
                         with torch.no_grad():
                             expert_mask = F.one_hot(top_k_index, num_classes=m_ref.num_experts + 1).permute(2, 1, 0)
@@ -2222,17 +1698,7 @@ def eval_prose_and_kl(
 # ============================================================================
 
 def resolve_or_build_lib(lib_arg: str | None) -> str:
-    if lib_arg and os.path.isfile(lib_arg):
-        return lib_arg
-    repo_root = Path(__file__).resolve().parent.parent
-    out_dir = Path(tempfile.gettempdir()) / "euq-bf16-bench" / "lib"
-    ext = "dylib" if sys.platform == "darwin" else "so"
-    lib_path = out_dir / f"libeuq_imix.{ext}"
-    subprocess.run(
-        ["make", "-C", str(repo_root), f"OUT={out_dir}", "lib-imix"],
-        check=True,
-    )
-    return str(lib_path)
+    return euq_common.resolve_or_build_lib(lib_arg, out_subdir=os.path.join("euq-bf16-bench", "lib"))
 
 
 def choose_scratch_dir(user_scratch: str | None, need_bytes: int) -> str:
@@ -2247,33 +1713,15 @@ def choose_scratch_dir(user_scratch: str | None, need_bytes: int) -> str:
     return os.path.join(tempfile.gettempdir(), "euq-bf16-bench", "scratch")
 
 
-def resolve_model_dir_for_loading(model_arg: str) -> tuple[str, str | None]:
-    """If a local directory has sharded model-00001-of-*.safetensors without an index JSON,
-    create a zero-copy symlink dir in /tmp with a synthesized model.safetensors.index.json."""
-    if not os.path.isdir(model_arg):
-        return model_arg, None
-    if os.path.isfile(os.path.join(model_arg, "model.safetensors")) or \
-       os.path.isfile(os.path.join(model_arg, "model.safetensors.index.json")) or \
-       os.path.isfile(os.path.join(model_arg, "pytorch_model.bin")):
-        return model_arg, None
-    shards = sorted(glob.glob(os.path.join(model_arg, "model-*-of-*.safetensors")))
-    if not shards:
-        return model_arg, None
-    from safetensors import safe_open
-    tmp_dir = tempfile.mkdtemp(prefix="euq_sharded_idx_")
-    for entry in os.listdir(model_arg):
-        os.symlink(os.path.join(model_arg, entry), os.path.join(tmp_dir, entry))
-    weight_map = {}
-    total_size = 0
-    for sp in shards:
-        bn = os.path.basename(sp)
-        total_size += os.path.getsize(sp)
-        with safe_open(sp, framework="pt", device="cpu") as sf:
-            for k in sf.keys():
-                weight_map[k] = bn
-    with open(os.path.join(tmp_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
-        json.dump({"metadata": {"total_size": total_size}, "weight_map": weight_map}, f, indent=2)
-    return tmp_dir, tmp_dir
+def should_compute_checkpoint_fingerprint(
+    append_to: str | None,
+    save_imatrix: str | None,
+    load_imatrix: str | None,
+) -> bool:
+    """Compute the full BF16 weight SHA-256 lazily ONLY when provenance binding
+    across runs/caches (`--append-to`, `--save-imatrix`, or `--load-imatrix`) is
+    active — avoiding a multi-dozen-GiB CPU hash pass on standalone one-shot runs."""
+    return bool(append_to or save_imatrix or load_imatrix)
 
 
 APPEND_PROVENANCE_KEYS = (
@@ -2281,6 +1729,7 @@ APPEND_PROVENANCE_KEYS = (
     "checkpoint_fingerprint",
     "bench_script_sha256",
     "euq_graph_sha256",
+    "euq_common_sha256",
     "libeuq_imix_sha256",
     "train_txt_sha256",
     "validation_txt_sha256",
@@ -2324,6 +1773,8 @@ def verify_imatrix_provenance(meta_bundle: dict, expected_imat_prov: dict) -> No
         raise SystemExit(
             "Cached imatrix is missing required provenance binding (checkpoint_fingerprint, splits, calib recipe, imatrix_sha256). Re-collect!"
         )
+    if not isinstance(saved_prov.get("checkpoint_fingerprint"), str) or not saved_prov.get("checkpoint_fingerprint"):
+        raise SystemExit("Cached imatrix is missing a non-empty checkpoint_fingerprint; re-collect!")
     for k in IMATRIX_PROVENANCE_KEYS:
         if k not in saved_prov or saved_prov.get(k) != expected_imat_prov.get(k):
             raise SystemExit(
@@ -2350,6 +1801,10 @@ def verify_append_provenance(existing_payload: dict, label: str, archs: str, pro
     ex_prov = existing_payload.get("provenance")
     if not isinstance(ex_prov, dict):
         raise SystemExit("--append-to prior receipt is missing provenance block")
+    if not isinstance(ex_prov.get("checkpoint_fingerprint"), str) or not ex_prov.get("checkpoint_fingerprint"):
+        raise SystemExit(
+            "--append-to prior receipt lacks a computed checkpoint_fingerprint (re-run baseline with --save-imatrix or --append-to)"
+        )
     for chk_k in APPEND_PROVENANCE_KEYS:
         if chk_k not in ex_prov or ex_prov.get(chk_k) != provenance.get(chk_k):
             raise SystemExit(
@@ -2419,6 +1874,7 @@ def main():
         "schema_version": 2,
         "bench_script_sha256": euq_graph.sha256_file(__file__),
         "euq_graph_sha256": euq_graph.sha256_file(euq_graph.__file__),
+        "euq_common_sha256": euq_graph.sha256_file(euq_common.__file__),
         "libeuq_imix_sha256": euq_graph.sha256_file(lib_path),
         "train_txt_sha256": euq_graph.sha256_file(train_txt),
         "validation_txt_sha256": euq_graph.sha256_file(val_txt),
@@ -2457,11 +1913,16 @@ def main():
     if use_dmap is None:
         model.to(device)
     model.eval()
-    checkpoint_fingerprint = euq_graph.compute_checkpoint_fingerprint(cfg, model)
-    provenance["checkpoint_fingerprint"] = checkpoint_fingerprint
+    if should_compute_checkpoint_fingerprint(args.append_to, args.save_imatrix, args.load_imatrix):
+        checkpoint_fingerprint = euq_graph.compute_checkpoint_fingerprint(cfg, model)
+        provenance["checkpoint_fingerprint"] = checkpoint_fingerprint
+        fp_log = checkpoint_fingerprint[:16]
+    else:
+        provenance["checkpoint_fingerprint"] = None
+        fp_log = "lazy-skipped"
     print(
         f"[bench] Loaded {model_cls.__name__} in {time.time() - t_load0:.1f}s "
-        f"(checkpoint_fp={checkpoint_fingerprint[:16]})",
+        f"(checkpoint_fp={fp_log})",
         flush=True,
     )
 

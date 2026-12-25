@@ -66,6 +66,42 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import euq_graph
+import euq_common
+from euq_common import (
+    EUQ_BATCH_EUQ_NVFP4_PLUS,
+    EUQ_BATCH_EUQ_NVFP4_STOCK,
+    EUQ_CB_LM3,
+    EUQ_CB_LM4,
+    EUQ_FMT_NF4_PRMT,
+    EUQ_FMT_Q3H,
+    EUQ_LLM_RHT_SEED,
+    EUQ_NVFP4_EUQ_PLUS,
+    EUQ_NVFP4_FOUR_OVER_SIX,
+    EUQ_NVFP4_STOCK_RTN,
+    EUQ_TFLAG_HADAMARD,
+    EUQ_TFLAG_SPLIT_PLANE,
+    EUQ_TFLAG_WARP_SWIZZLE,
+    EuqBatchOpts,
+    EuqBatchResult,
+    EuqImixOpts,
+    EuqImixStats,
+    EuqLib,
+    EuqLlmLayout,
+    EuqLlmSpec,
+    EuqNvfp4Matrix,
+    EuqNvfp4Opts,
+    available_host_ram_gib,
+    resolve_model_dir_for_loading,
+)
+from euq_graph import (
+    EXCLUDE_PATH_SUBSTRS,
+    discover_quant_targets,
+    is_quant_fused_experts,
+    is_quant_linear,
+)
+
+# Backwards-compatible alias retained for external callers & audit tests
+EuqConvertLib = EuqLib
 
 try:
     from transformers import AutoModelForImageTextToText
@@ -73,554 +109,91 @@ except ImportError:
     AutoModelForImageTextToText = None
 
 
-# ============================================================================
-# C11 `libeuq_imix` ctypes Bindings (NVFP4 + Batch + `.eukc v1` Writer)
-# ============================================================================
-
-EUQ_NVFP4_STOCK_RTN = 0
-EUQ_NVFP4_FOUR_OVER_SIX = 1
-EUQ_NVFP4_EUQ_PLUS = 2
-
-EUQ_BATCH_EUQ_NVFP4_PLUS = 2
-EUQ_BATCH_EUQ_NVFP4_STOCK = 7
-
-EUQ_FMT_Q3H = 21
-EUQ_FMT_NF4_PRMT = 22
-EUQ_CB_LM4 = 2
-EUQ_CB_LM3 = 5
-EUQ_TFLAG_HADAMARD = 1 << 0
-EUQ_TFLAG_WARP_SWIZZLE = 1 << 1
-EUQ_TFLAG_SPLIT_PLANE = 1 << 9
-EUQ_LLM_RHT_SEED = 0x51A7F00D
-
-
-class EuqNvfp4Opts(ctypes.Structure):
-    _fields_ = [
-        ("mode", ctypes.c_int),
-        ("hadamard_blk", ctypes.c_uint32),
-        ("rht_seed", ctypes.c_uint32),
-        ("w4a4_mode", ctypes.c_int),
-        ("alpha_override", ctypes.c_float),
-        ("s_min", ctypes.c_float),
-        ("s_max", ctypes.c_float),
-        ("cd_iters", ctypes.c_int),
-        ("u_ridge", ctypes.c_float),
-        ("global_scale_override", ctypes.c_float),
-        ("orig_k", ctypes.c_uint64),
-    ]
-
-
-class EuqNvfp4Matrix(ctypes.Structure):
-    _fields_ = [
-        ("N", ctypes.c_uint64),
-        ("K", ctypes.c_uint64),
-        ("mode", ctypes.c_uint32),
-        ("hadamard_blk", ctypes.c_uint32),
-        ("rht_seed", ctypes.c_uint32),
-        ("global_scale", ctypes.c_float),
-        ("chosen_alpha", ctypes.c_float),
-        ("effective_bpw", ctypes.c_double),
-        ("qs", ctypes.POINTER(ctypes.c_uint8)),
-        ("scales", ctypes.POINTER(ctypes.c_uint8)),
-        ("chan_scale", ctypes.POINTER(ctypes.c_float)),
-    ]
-
-
-class EuqBatchOpts(ctypes.Structure):
-    _fields_ = [
-        ("codec", ctypes.c_int),
-        ("hadamard_blk", ctypes.c_uint32),
-        ("rht_seed", ctypes.c_uint32),
-        ("w4a4_mode", ctypes.c_int),
-        ("return_rotated", ctypes.c_int),
-        ("alpha_override", ctypes.c_float),
-        ("s_min", ctypes.c_float),
-        ("s_max", ctypes.c_float),
-        ("cd_iters", ctypes.c_int),
-        ("u_ridge", ctypes.c_float),
-        ("n_threads", ctypes.c_int),
-        ("global_scale_override", ctypes.c_float),
-    ]
-
-
-class EuqBatchResult(ctypes.Structure):
-    _fields_ = [
-        ("padded_k", ctypes.c_uint64),
-        ("hadamard_blk", ctypes.c_uint32),
-        ("rht_seed", ctypes.c_uint32),
-        ("global_scale", ctypes.c_float),
-        ("chosen_alpha", ctypes.c_float),
-        ("effective_bpw", ctypes.c_double),
-        ("weighted_sqnr_db", ctypes.c_double),
-        ("unweighted_sqnr_db", ctypes.c_double),
-    ]
-
-
-class EuqLlmSpec(ctypes.Structure):
-    _fields_ = [
-        ("fmt", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("group_size", ctypes.c_uint32),
-        ("hadamard_blk", ctypes.c_uint32),
-        ("rht_seed", ctypes.c_uint32),
-        ("codebook_id", ctypes.c_uint32),
-    ]
-
-
-class EuqLlmLayout(ctypes.Structure):
-    _fields_ = [
-        ("plane_off", ctypes.c_uint64 * 3),
-        ("plane_bytes", ctypes.c_uint64 * 3),
-        ("n_planes", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32),
-        ("total_bytes", ctypes.c_uint64),
-        ("effective_bpw", ctypes.c_double),
-    ]
-
-
-class EuqImixOpts(ctypes.Structure):
-    _fields_ = [
-        ("alpha_override", ctypes.c_float),
-        ("s_min", ctypes.c_float),
-        ("s_max", ctypes.c_float),
-        ("cd_iters", ctypes.c_int),
-        ("w4a4_mode", ctypes.c_int),
-        ("u_ridge", ctypes.c_float),
-    ]
-
-
-class EuqImixStats(ctypes.Structure):
-    _fields_ = [
-        ("chosen_alpha", ctypes.c_float),
-        ("effective_bpw", ctypes.c_double),
-        ("weighted_sqnr_db", ctypes.c_double),
-        ("unweighted_sqnr_db", ctypes.c_double),
-        ("weighted_mse", ctypes.c_double),
-        ("unweighted_cosine", ctypes.c_double),
-        ("weighted_cosine", ctypes.c_double),
-        ("rms_rel_err", ctypes.c_double),
-    ]
-
-
-class EuqConvertLib:
-    def __init__(self, lib_path: str):
-        self.path = lib_path
-        lib = ctypes.CDLL(lib_path)
-        self.lib = lib
-
-        lib.euq_e4m3fn_u_to_f32.argtypes = [ctypes.c_uint8]
-        lib.euq_e4m3fn_u_to_f32.restype = ctypes.c_float
-
-        lib.euq_imix_fill_rht_signs.argtypes = [
-            ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)
-        ]
-        lib.euq_imix_fill_rht_signs.restype = ctypes.c_int
-
-        lib.euq_imix_fill_wht_matrix.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)]
-        lib.euq_imix_fill_wht_matrix.restype = ctypes.c_int
-
-        lib.euq_batch_opts_default.argtypes = [ctypes.c_int, ctypes.POINTER(EuqBatchOpts)]
-        lib.euq_batch_opts_default.restype = None
-
-        lib.euq_batch_padded_k.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_uint64]
-        lib.euq_batch_padded_k.restype = ctypes.c_uint64
-
-        lib.euq_imix_batch_quant_dequant.argtypes = [
-            ctypes.POINTER(ctypes.c_float), ctypes.c_uint64, ctypes.c_uint64,
-            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(EuqBatchOpts),
-            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
-            ctypes.POINTER(EuqBatchResult),
-        ]
-        lib.euq_imix_batch_quant_dequant.restype = ctypes.c_int
-
-        lib.euq_nvfp4_opts_default.argtypes = [ctypes.c_int, ctypes.POINTER(EuqNvfp4Opts)]
-        lib.euq_nvfp4_opts_default.restype = None
-
-        lib.euq_nvfp4_quantize.argtypes = [
-            ctypes.POINTER(ctypes.c_float), ctypes.c_uint64, ctypes.c_uint64,
-            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(EuqNvfp4Opts),
-            ctypes.POINTER(EuqNvfp4Matrix),
-        ]
-        lib.euq_nvfp4_quantize.restype = ctypes.c_int
-
-        lib.euq_nvfp4_dequant.argtypes = [ctypes.POINTER(EuqNvfp4Matrix), ctypes.POINTER(ctypes.c_float)]
-        lib.euq_nvfp4_dequant.restype = ctypes.c_int
-
-        lib.euq_nvfp4_free.argtypes = [ctypes.POINTER(EuqNvfp4Matrix)]
-        lib.euq_nvfp4_free.restype = None
-
-        lib.euq_llm_mat_layout.argtypes = [
-            ctypes.POINTER(EuqLlmSpec), ctypes.c_uint64, ctypes.c_uint64,
-            ctypes.POINTER(EuqLlmLayout),
-        ]
-        lib.euq_llm_mat_layout.restype = ctypes.c_int
-
-        lib.euq_imix_opts_default.argtypes = [ctypes.POINTER(EuqImixOpts)]
-        lib.euq_imix_opts_default.restype = None
-
-        lib.euq_imix_pack_llm_matrix.argtypes = [
-            ctypes.POINTER(ctypes.c_float), ctypes.c_uint64, ctypes.c_uint64,
-            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(EuqLlmSpec),
-            ctypes.POINTER(EuqImixOpts), ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(EuqImixStats),
-        ]
-        lib.euq_imix_pack_llm_matrix.restype = ctypes.c_int
-
-        lib.euq_llm_eukc_begin.argtypes = [
-            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_char_p
-        ]
-        lib.euq_llm_eukc_begin.restype = ctypes.c_void_p
-
-        lib.euq_llm_eukc_add_tensor.argtypes = [
-            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64,
-            ctypes.POINTER(EuqLlmSpec), ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
-            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-        ]
-        lib.euq_llm_eukc_add_tensor.restype = ctypes.c_int
-
-        lib.euq_llm_eukc_finalize.argtypes = [
-            ctypes.c_void_p, ctypes.c_char_p,
-            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-            ctypes.c_char_p, ctypes.c_size_t,
-        ]
-        lib.euq_llm_eukc_finalize.restype = ctypes.c_int
-
-        lib.euq_llm_eukc_free.argtypes = [ctypes.c_void_p]
-        lib.euq_llm_eukc_free.restype = None
-
-    def rht_signs(self, k: int, seed: int = EUQ_LLM_RHT_SEED) -> np.ndarray:
-        arr = np.empty(k, dtype=np.float32)
-        rc = self.lib.euq_imix_fill_rht_signs(
-            ctypes.c_uint64(k), ctypes.c_uint32(seed),
-            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        )
-        if rc != 0:
-            raise RuntimeError(f"euq_imix_fill_rht_signs failed (k={k})")
-        return arr
-
-    def wht_matrix(self, b: int) -> np.ndarray:
-        arr = np.empty((b, b), dtype=np.float32)
-        rc = self.lib.euq_imix_fill_wht_matrix(
-            ctypes.c_uint32(b), arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        )
-        if rc != 0:
-            raise RuntimeError(f"euq_imix_fill_wht_matrix failed (b={b})")
-        return arr
-
-    def batch_quant_dequant(
-        self,
-        w_f32: np.ndarray,
-        act_rms: np.ndarray | None,
-        codec: int,
-        *,
-        hadamard_blk: int = 0,
-        w4a4_mode: int = 0,
-        return_rotated: int = 0,
-        cd_iters: int = -1,
-        u_ridge: float = 0.05,
-        n_threads: int = 0,
-        alpha_override: float = -1.0,
-        global_scale_override: float = 0.0,
-    ):
-        w_c = np.ascontiguousarray(w_f32, dtype=np.float32)
-        n, k = w_c.shape
-        opts = EuqBatchOpts()
-        self.lib.euq_batch_opts_default(codec, ctypes.byref(opts))
-        if hadamard_blk > 0:
-            opts.hadamard_blk = hadamard_blk
-        opts.w4a4_mode = int(w4a4_mode)
-        opts.return_rotated = int(return_rotated)
-        opts.alpha_override = float(alpha_override)
-        if cd_iters >= 0:
-            opts.cd_iters = int(cd_iters)
-        opts.u_ridge = float(u_ridge)
-        opts.n_threads = int(n_threads)
-        opts.global_scale_override = float(global_scale_override)
-
-        k_pad = int(self.lib.euq_batch_padded_k(codec, opts.hadamard_blk, k))
-        out_cols = k_pad if return_rotated else k
-        w_out = np.empty((n, out_cols), dtype=np.float32)
-        s_out = np.empty(out_cols, dtype=np.float32)
-        res = EuqBatchResult()
-        rms_ptr = None
-        rms_c = None
-        if act_rms is not None:
-            rms_c = np.ascontiguousarray(act_rms, dtype=np.float32)
-            rms_ptr = rms_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        rc = self.lib.euq_imix_batch_quant_dequant(
-            w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            ctypes.c_uint64(n), ctypes.c_uint64(k),
-            rms_ptr, ctypes.byref(opts),
-            w_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            s_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            ctypes.byref(res),
-        )
-        if rc != 0:
-            raise RuntimeError(f"euq_imix_batch_quant_dequant failed for ({n},{k})")
-        return w_out, s_out, res
-
-    def pack_nvfp4(
-        self,
-        w_f32: np.ndarray,
-        act_rms: np.ndarray | None,
-        *,
-        hadamard_blk: int = 0,
-        w4a4_mode: int = 0,
-        cd_iters: int = 2,
-        alpha_override: float = -1.0,
-        u_ridge: float = 0.05,
-        global_scale_override: float = 0.0,
-        keep_dq_ref: bool = True,
-    ) -> dict:
-        w_c = np.ascontiguousarray(w_f32, dtype=np.float32)
-        n, k = w_c.shape
-        align = max(16, hadamard_blk)
-        k_pad = ((k + align - 1) // align) * align
-        if k_pad != k:
-            w_pad = np.zeros((n, k_pad), dtype=np.float32)
-            w_pad[:, :k] = w_c
-            w_c = w_pad
-        rms_ptr = None
-        rms_pad = None
-        if act_rms is not None:
-            rms_pad = np.zeros(k_pad, dtype=np.float32)
-            rms_pad[:k] = np.ascontiguousarray(act_rms, dtype=np.float32)
-            rms_ptr = rms_pad.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-
-        opts = EuqNvfp4Opts()
-        self.lib.euq_nvfp4_opts_default(EUQ_NVFP4_EUQ_PLUS, ctypes.byref(opts))
-        opts.hadamard_blk = int(hadamard_blk)
-        opts.rht_seed = EUQ_LLM_RHT_SEED
-        opts.w4a4_mode = int(w4a4_mode)
-        opts.alpha_override = float(alpha_override)
-        opts.s_min = 0.25
-        opts.s_max = 16.0
-        opts.cd_iters = int(cd_iters if hadamard_blk > 0 else 0)
-        opts.u_ridge = float(u_ridge)
-        opts.global_scale_override = float(global_scale_override)
-        opts.orig_k = int(k)
-
-        mat = EuqNvfp4Matrix()
-        rc = self.lib.euq_nvfp4_quantize(
-            w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            ctypes.c_uint64(n),
-            ctypes.c_uint64(k_pad),
-            rms_ptr,
-            ctypes.byref(opts),
-            ctypes.byref(mat),
-        )
-        if rc != 0:
-            raise RuntimeError(f"euq_nvfp4_quantize failed for shape=({n},{k_pad})")
-
-        try:
-            qs = np.ctypeslib.as_array(mat.qs, shape=(n, k_pad // 2)).copy()
-            scales_u8 = np.ctypeslib.as_array(mat.scales, shape=(n, k_pad // 16)).copy()
-            chan_scale = np.ctypeslib.as_array(mat.chan_scale, shape=(k_pad,)).copy()
-            gs = float(mat.global_scale)
-            alpha = float(mat.chosen_alpha)
-            eff_bpw = float(mat.effective_bpw) * (float(k_pad) / float(k))
-
-            dq = np.empty((n, k_pad), dtype=np.float32)
-            rc_dq = self.lib.euq_nvfp4_dequant(
-                ctypes.byref(mat), dq.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-            )
-            if rc_dq != 0:
-                raise RuntimeError("euq_nvfp4_dequant failed")
-        finally:
-            self.lib.euq_nvfp4_free(ctypes.byref(mat))
-
-        w_orig = w_c[:, :k].astype(np.float64)
-        w_hat = dq[:, :k].astype(np.float64)
-        diff = w_orig - w_hat
-        u_sig = float(np.sum(w_orig ** 2))
-        u_err = float(np.sum(diff ** 2))
-        if act_rms is not None:
-            d = act_rms.astype(np.float64) ** 2
-            w_sig = float(np.sum((w_orig ** 2) * d[None, :]))
-            w_err = float(np.sum((diff ** 2) * d[None, :]))
-        else:
-            w_sig, w_err = u_sig, u_err
-        sqnr_db = 10.0 * math.log10((w_sig + 1e-30) / max(w_err, 1e-30)) if w_err > 1e-30 else 99.0
-
-        # compressed-tensors / vLLM convention stores weight_global_scale = 1 / global_scale
-        ct_global_scale = (1.0 / gs) if gs > 1e-30 else 1.0
-        return {
-            "qs": qs,
-            "scales_u8": scales_u8,
-            "global_scale_mul": gs,
-            "weight_global_scale": np.array([ct_global_scale], dtype=np.float32),
-            "chan_scale": chan_scale[:k],
-            "chan_scale_pad": chan_scale,
-            "chosen_alpha": alpha,
-            "effective_bpw": eff_bpw,
-            "weighted_sqnr_db": sqnr_db,
-            "u_sig": u_sig,
-            "u_err": u_err,
-            "w_sig": w_sig,
-            "w_err": w_err,
-            "n": n,
-            "k": k,
-            "k_pad": k_pad,
-            "dq_ref": dq[:, :k].copy() if keep_dq_ref else None,
-        }
-
-    def pack_eukc_llm(
-        self,
-        w_f32: np.ndarray,
-        act_rms: np.ndarray | None,
-        *,
-        is_q3h: bool = False,
-        cd_iters: int = 2,
-        u_ridge: float = 0.05,
-    ) -> dict:
-        w_c = np.ascontiguousarray(w_f32, dtype=np.float32)
-        n, k = w_c.shape
-        k_pad = ((k + 63) // 64) * 64
-        if k_pad != k:
-            w_pad = np.zeros((n, k_pad), dtype=np.float32)
-            w_pad[:, :k] = w_c
-            w_c = w_pad
-        rms_ptr = None
-        rms_pad = None
-        if act_rms is not None:
-            rms_pad = np.zeros(k_pad, dtype=np.float32)
-            rms_pad[:k] = np.ascontiguousarray(act_rms, dtype=np.float32)
-            rms_ptr = rms_pad.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-
-        spec = EuqLlmSpec()
-        spec.fmt = EUQ_FMT_Q3H if is_q3h else EUQ_FMT_NF4_PRMT
-        spec.flags = EUQ_TFLAG_HADAMARD | EUQ_TFLAG_WARP_SWIZZLE | EUQ_TFLAG_SPLIT_PLANE
-        spec.group_size = 64
-        spec.hadamard_blk = 64
-        spec.rht_seed = EUQ_LLM_RHT_SEED
-        spec.codebook_id = EUQ_CB_LM3 if is_q3h else EUQ_CB_LM4
-
-        lay = EuqLlmLayout()
-        if self.lib.euq_llm_mat_layout(ctypes.byref(spec), n, k_pad, ctypes.byref(lay)) != 0:
-            raise RuntimeError(f"euq_llm_mat_layout failed for ({n},{k_pad})")
-
-        opts = EuqImixOpts()
-        self.lib.euq_imix_opts_default(ctypes.byref(opts))
-        opts.s_min = 0.25
-        opts.s_max = 16.0
-        opts.cd_iters = int(cd_iters if act_rms is not None else 0)
-        opts.u_ridge = float(u_ridge)
-        if act_rms is None:
-            opts.alpha_override = 0.0
-
-        dst = np.empty(int(lay.total_bytes), dtype=np.uint8)
-        chan_scale = np.ones(k_pad, dtype=np.float32)
-        stats = EuqImixStats()
-        rc = self.lib.euq_imix_pack_llm_matrix(
-            w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            ctypes.c_uint64(n),
-            ctypes.c_uint64(k_pad),
-            rms_ptr,
-            ctypes.byref(spec),
-            ctypes.byref(opts),
-            dst.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            ctypes.c_size_t(dst.size),
-            chan_scale.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            ctypes.byref(stats),
-        )
-        if rc != 0:
-            raise RuntimeError(f"euq_imix_pack_llm_matrix failed for ({n},{k_pad})")
-
-        return {
-            "spec": spec,
-            "packed": dst,
-            "chan_scale": chan_scale[:k],
-            "chosen_alpha": float(stats.chosen_alpha),
-            "effective_bpw": float(stats.effective_bpw) * (float(k_pad) / float(k)),
-            "weighted_sqnr_db": float(stats.weighted_sqnr_db),
-            "unweighted_sqnr_db": float(stats.unweighted_sqnr_db),
-            "unweighted_cosine": float(stats.unweighted_cosine),
-            "weighted_cosine": float(stats.weighted_cosine),
-            "rms_rel_err": float(stats.rms_rel_err),
-            "n": n,
-            "k": k,
-            "k_pad": k_pad,
-        }
-
-
-# ============================================================================
-# Helpers: Library Resolution, Target Discovery, Calibration, Verification
-# ============================================================================
-
-EXCLUDE_PATH_SUBSTRS = (
-    "vision", "visual", "audio", "image", "multimodal", "merger",
-    "embed", "lm_head", "norm", "per_layer", ".ple.", "router",
-    "hyper_connection",
-)
-
-
-def is_quant_linear(name: str) -> bool:
-    if ".layers." not in name:
-        return False
-    low = name.lower()
-    if low.startswith("mtp.") or ".mtp." in low:
-        return False
-    if any(b in low for b in EXCLUDE_PATH_SUBSTRS):
-        return False
-    leaf = name.rsplit(".", 1)[-1]
-    return leaf not in ("gate", "router", "shared_expert_gate", "in_proj_a", "in_proj_b")
-
-
-def is_quant_fused_experts(name: str, mod: nn.Module) -> bool:
-    if ".layers." not in name:
-        return False
-    low = name.lower()
-    if low.startswith("mtp.") or ".mtp." in low:
-        return False
-    if any(b in low for b in EXCLUDE_PATH_SUBSTRS):
-        return False
-    gu = getattr(mod, "gate_up_proj", None)
-    dn = getattr(mod, "down_proj", None)
-    return (
-        isinstance(gu, nn.Parameter) and gu.ndim == 3
-        and isinstance(dn, nn.Parameter) and dn.ndim == 3
-        and hasattr(mod, "act_fn") and hasattr(mod, "num_experts")
-    )
-
-
-def resolve_model_dir_for_loading(model_arg: str) -> tuple[str, str | None]:
-    """If a local directory has sharded model-00001-of-*.safetensors without an index JSON,
-    create a zero-copy symlink dir in /tmp with a synthesized model.safetensors.index.json."""
-    if not os.path.isdir(model_arg):
-        return model_arg, None
-    if os.path.isfile(os.path.join(model_arg, "model.safetensors")) or \
-       os.path.isfile(os.path.join(model_arg, "model.safetensors.index.json")) or \
-       os.path.isfile(os.path.join(model_arg, "pytorch_model.bin")):
-        return model_arg, None
-    shards = sorted(glob.glob(os.path.join(model_arg, "model-*-of-*.safetensors")))
-    if not shards:
-        return model_arg, None
-    from safetensors import safe_open
-    tmp_dir = tempfile.mkdtemp(prefix="euq_convert_idx_")
-    for entry in os.listdir(model_arg):
-        os.symlink(os.path.join(model_arg, entry), os.path.join(tmp_dir, entry))
-    weight_map = {}
-    total_size = 0
-    for sp in shards:
-        bn = os.path.basename(sp)
-        total_size += os.path.getsize(sp)
-        with safe_open(sp, framework="pt", device="cpu") as sf:
-            for k in sf.keys():
-                weight_map[k] = bn
-    with open(os.path.join(tmp_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
-        json.dump({"metadata": {"total_size": total_size}, "weight_map": weight_map}, f, indent=2)
-    return tmp_dir, tmp_dir
-
-
 def resolve_or_build_lib(lib_arg: str | None) -> str:
-    if lib_arg and os.path.isfile(lib_arg):
-        return lib_arg
-    repo_root = Path(__file__).resolve().parent.parent
-    out_dir = Path(tempfile.gettempdir()) / "euq-convert-lib"
-    ext = "dll" if sys.platform == "win32" else ("dylib" if sys.platform == "darwin" else "so")
-    lib_path = out_dir / f"libeuq_imix.{ext}"
-    subprocess.run(["make", "-C", str(repo_root), f"OUT={out_dir}", "lib-imix"], check=True)
-    return str(lib_path)
+    return euq_common.resolve_or_build_lib(lib_arg, out_subdir="euq-convert-lib")
+
+
+def _tensor_storage_ptr(t: torch.Tensor) -> int:
+    if hasattr(t, "untyped_storage"):
+        return int(t.untyped_storage().data_ptr())
+    return int(t.storage().data_ptr())
+
+
+def _dedup_exempt_tensor(t_ex: torch.Tensor, seen_storage_ptrs: set[int]) -> torch.Tensor:
+    """Clones tensors sharing underlying storage (including non-zero-offset views)
+    so `safetensors.torch.save_file` never raises shared-memory errors."""
+    t_ex = t_ex.detach().cpu().contiguous()
+    sptr = _tensor_storage_ptr(t_ex)
+    if sptr in seen_storage_ptrs:
+        t_ex = t_ex.clone()
+        sptr = _tensor_storage_ptr(t_ex)
+    seen_storage_ptrs.add(sptr)
+    return t_ex
+
+
+def run_calibration_with_optional_hybrid_dispatch(
+    model: nn.Module,
+    tokenizer,
+    calib_file: str,
+    linears: list,
+    fused_experts: list,
+    device: torch.device,
+    *,
+    n_seqs: int,
+    seq_len: int,
+    prefix_ids: list[int] | None,
+    total_params: int,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict]:
+    """Runs activation calibration on `device`, falling back to Accelerate
+    GPU+CPU hybrid dispatch when BF16 weights exceed 85% of currently available
+    VRAM. Always detaches Accelerate hooks via `remove_hook_from_submodules(model)`
+    and restores `model` to CPU in a `finally` block."""
+    dispatched = False
+    if device.type == "cuda":
+        try:
+            vram_free, vram_total = torch.cuda.mem_get_info(device)
+        except Exception:
+            vram_total = torch.cuda.get_device_properties(device).total_memory
+            vram_free = vram_total
+        avail_vram_bytes = min(vram_free, vram_total)
+        est_bytes = total_params * 2
+        if est_bytes > int(avail_vram_bytes * 0.85):
+            from accelerate import dispatch_model, infer_auto_device_map
+            avail_vram_gib = avail_vram_bytes / float(1 << 30)
+            gpu_budget_gib = max(1, int(math.floor(avail_vram_gib * 0.80)))
+            if avail_vram_gib < 1.25:
+                gpu_budget_str = f"{max(256, int(avail_vram_gib * 800))}MiB"
+            else:
+                gpu_budget_str = f"{gpu_budget_gib}GiB"
+            avail_cpu_gib = max(4, int(math.floor(available_host_ram_gib() * 0.85)))
+            no_split = list(getattr(model, "_no_split_modules", None) or [])
+            dmap = infer_auto_device_map(
+                model,
+                max_memory={device.index or 0: gpu_budget_str, "cpu": f"{avail_cpu_gib}GiB"},
+                no_split_module_classes=no_split,
+            )
+            print(
+                f"[euq-convert] Model BF16 ({est_bytes/(1<<30):.1f} GiB) > 85% available VRAM "
+                f"({avail_vram_gib:.1f} GiB); dispatching hybrid GPU({gpu_budget_str})+CPU({avail_cpu_gib}GiB) for calibration.",
+                flush=True,
+            )
+            dispatch_model(model, device_map=dmap)
+            dispatched = True
+    try:
+        if not dispatched:
+            model.to(device)
+        return collect_imatrix_from_text(
+            model, tokenizer, calib_file, linears, fused_experts, device,
+            n_seqs=n_seqs, seq_len=seq_len, prefix_ids=prefix_ids,
+        )
+    finally:
+        if dispatched:
+            from accelerate.hooks import remove_hook_from_submodules
+            remove_hook_from_submodules(model)
+            if hasattr(model, "hf_device_map"):
+                delattr(model, "hf_device_map")
+        model.to("cpu")
+        euq_common.empty_device_cache(device)
 
 
 def dequant_nvfp4_from_disk_tensors(
@@ -717,161 +290,24 @@ def collect_imatrix_from_text(
     seq_len: int,
     prefix_ids: list[int] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict]:
-    """Collects per-channel RMS `sqrt(E[x_j^2])` AND exact per-channel `max_t |x_{t,j}|`
-    (so folded input amax `max_j(chan_amax_j / s_j)` is exact without a 2nd forward pass!)."""
-    with open(calib_txt, "r", encoding="utf-8") as f:
-        text = f.read()
-    char_budget = max(n_seqs * seq_len * 8, 512_000)
-    ids = tokenizer.encode(text[:char_budget], add_special_tokens=False)
-    while len(ids) < n_seqs * seq_len and char_budget < len(text):
-        char_budget = min(len(text), char_budget * 2)
-        ids = tokenizer.encode(text[:char_budget], add_special_tokens=False)
-    n_avail = min(n_seqs, len(ids) // seq_len)
-    if n_avail < 1:
-        raise RuntimeError(f"Insufficient tokens in {calib_txt}: got {len(ids)}, need >= {seq_len}")
-
-    lin_ss_dev: dict[str, torch.Tensor] = {}
-    lin_camax_dev: dict[str, torch.Tensor] = {}
-    lin_ss: dict[str, torch.Tensor] = {}
-    lin_camax: dict[str, np.ndarray] = {}
-    lin_cnt: dict[str, int] = {}
-    hooks = []
-
-    def make_lin_hook(name: str):
-        def hook(_m, inputs):
-            x = inputs[0]
-            if not isinstance(x, torch.Tensor) or x.numel() == 0:
-                return
-            x2 = x.detach().reshape(-1, x.shape[-1]).to(torch.float32)
-            ss = x2.square().sum(dim=0)
-            cm = x2.abs().amax(dim=0)
-            lin_ss_dev[name] = ss if name not in lin_ss_dev else (lin_ss_dev[name] + ss)
-            lin_camax_dev[name] = cm if name not in lin_camax_dev else torch.maximum(lin_camax_dev[name], cm)
-            lin_cnt[name] = lin_cnt.get(name, 0) + int(x2.shape[0])
-        return hook
-
-    for name, mod in linears:
-        hooks.append(mod.register_forward_pre_hook(make_lin_hook(name)))
-
-    exp_gu_dev, exp_dn_dev = {}, {}
-    exp_gu_amax_dev, exp_dn_amax_dev = {}, {}
-    exp_gu_ss, exp_dn_ss = {}, {}
-    exp_gu_amax, exp_dn_amax = {}, {}
-    exp_cnt = {}
-
-    def make_exp_hook(name: str, mod: nn.Module):
-        n_exp = int(mod.num_experts)
-        k_gu, k_dn = int(mod.gate_up_proj.shape[-1]), int(mod.down_proj.shape[-1])
-        exp_gu_ss[name] = torch.zeros((n_exp, k_gu), dtype=torch.float64)
-        exp_dn_ss[name] = torch.zeros((n_exp, k_dn), dtype=torch.float64)
-        exp_gu_amax[name] = np.zeros((n_exp, k_gu), dtype=np.float32)
-        exp_dn_amax[name] = np.zeros((n_exp, k_dn), dtype=np.float32)
-        exp_cnt[name] = torch.zeros(n_exp, dtype=torch.int64)
-
-        def hook(m_self, inputs):
-            hidden_states, top_k_index = inputs[0], inputs[1]
-            if top_k_index.is_floating_point() and len(inputs) >= 3 and not inputs[2].is_floating_point():
-                top_k_index = inputs[2]
-            dev_e = hidden_states.device
-            if name not in exp_gu_dev:
-                exp_gu_dev[name] = torch.zeros((n_exp, k_gu), device=dev_e, dtype=torch.float32)
-                exp_dn_dev[name] = torch.zeros((n_exp, k_dn), device=dev_e, dtype=torch.float32)
-                exp_gu_amax_dev[name] = torch.zeros((n_exp, k_gu), device=dev_e, dtype=torch.float32)
-                exp_dn_amax_dev[name] = torch.zeros((n_exp, k_dn), device=dev_e, dtype=torch.float32)
-            with torch.no_grad():
-                mask = F.one_hot(top_k_index.long(), num_classes=n_exp + 1).permute(2, 1, 0)
-                cnt = mask[:n_exp].sum(dim=(-1, -2)).cpu().to(torch.int64)
-                exp_cnt[name] += cnt
-                hits = (cnt > 0).nonzero(as_tuple=False).flatten().tolist()
-                gu_w = m_self.gate_up_proj
-                for e in hits:
-                    _, tok_idx = torch.where(mask[e])
-                    xs = hidden_states[tok_idx]
-                    xs_f = xs.to(torch.float32)
-                    exp_gu_dev[name][e] += xs_f.square().sum(dim=0)
-                    exp_gu_amax_dev[name][e] = torch.maximum(exp_gu_amax_dev[name][e], xs_f.abs().amax(dim=0))
-                    w_e = gu_w[e] if gu_w.device == xs.device else gu_w[e].to(xs.device)
-                    g, u = F.linear(xs, w_e).chunk(2, dim=-1)
-                    act = (m_self.act_fn(g) * u).to(torch.float32)
-                    exp_dn_dev[name][e] += act.square().sum(dim=0)
-                    exp_dn_amax_dev[name][e] = torch.maximum(exp_dn_amax_dev[name][e], act.abs().amax(dim=0))
-        return hook
-
-    for name, mod in fused_experts:
-        hooks.append(mod.register_forward_pre_hook(make_exp_hook(name, mod)))
-
-    t0 = time.time()
-    pref = list(prefix_ids) if prefix_ids else []
-    try:
-        inp_dev = model.get_input_embeddings().weight.device
-    except Exception:
-        inp_dev = device
-    if inp_dev.type == "meta":
-        inp_dev = device
-    model.eval()
-    with torch.inference_mode():
-        for i in range(n_avail):
-            chunk = pref + ids[i * seq_len : (i + 1) * seq_len]
-            inp = torch.tensor([chunk], dtype=torch.long, device=inp_dev)
-            model(input_ids=inp, use_cache=False)
-            for name, t_dev in lin_ss_dev.items():
-                tc = t_dev.detach().cpu().to(torch.float64).clone()
-                lin_ss[name] = tc if name not in lin_ss else (lin_ss[name] + tc)
-                t_dev.zero_()
-            for name, cm_dev in lin_camax_dev.items():
-                # CRITICAL: .copy() prevents CPU zero-copy aliasing with cm_dev.zero_()!
-                cm_np = cm_dev.detach().cpu().numpy().copy()
-                lin_camax[name] = cm_np if name not in lin_camax else np.maximum(lin_camax[name], cm_np)
-                cm_dev.zero_()
-            for name in exp_gu_dev:
-                exp_gu_ss[name] += exp_gu_dev[name].detach().cpu().to(torch.float64)
-                exp_gu_dev[name].zero_()
-                exp_dn_ss[name] += exp_dn_dev[name].detach().cpu().to(torch.float64)
-                exp_dn_dev[name].zero_()
-                exp_gu_amax[name] = np.maximum(exp_gu_amax[name], exp_gu_amax_dev[name].detach().cpu().numpy().copy())
-                exp_gu_amax_dev[name].zero_()
-                exp_dn_amax[name] = np.maximum(exp_dn_amax[name], exp_dn_amax_dev[name].detach().cpu().numpy().copy())
-                exp_dn_amax_dev[name].zero_()
-    for h in hooks:
-        h.remove()
-
-    rms_map: dict[str, np.ndarray] = {}
-    camax_map: dict[str, np.ndarray] = {}
-    for name, _ in linears:
-        if name in lin_ss and lin_cnt.get(name, 0) >= euq_graph.MIN_CALIB_OBS:
-            rms_map[name] = torch.sqrt((lin_ss[name] / float(lin_cnt[name])).clamp(min=0.0)).to(torch.float32).numpy()
-            if name in lin_camax:
-                camax_map[name] = lin_camax[name].astype(np.float32)
-    for name, mod in fused_experts:
-        n_exp = int(mod.num_experts)
-        tot = max(1.0, float(exp_cnt[name].sum().item()))
-        gu_sh = torch.sqrt((exp_gu_ss[name].sum(dim=0) / tot).clamp(min=0.0)).to(torch.float32).numpy()
-        dn_sh = torch.sqrt((exp_dn_ss[name].sum(dim=0) / tot).clamp(min=0.0)).to(torch.float32).numpy()
-        gu_am_sh = np.max(exp_gu_amax[name], axis=0).astype(np.float32)
-        dn_am_sh = np.max(exp_dn_amax[name], axis=0).astype(np.float32)
-        for e in range(n_exp):
-            c = int(exp_cnt[name][e].item())
-            if c >= euq_graph.MIN_FUSED_EXPERT_CALIB_OBS:
-                rms_map[f"{name}.gate_up_proj.{e}"] = torch.sqrt((exp_gu_ss[name][e] / float(c)).clamp(min=0.0)).to(torch.float32).numpy()
-                rms_map[f"{name}.down_proj.{e}"] = torch.sqrt((exp_dn_ss[name][e] / float(c)).clamp(min=0.0)).to(torch.float32).numpy()
-                camax_map[f"{name}.gate_up_proj.{e}"] = exp_gu_amax[name][e].astype(np.float32)
-                camax_map[f"{name}.down_proj.{e}"] = exp_dn_amax[name][e].astype(np.float32)
-            else:
-                rms_map[f"{name}.gate_up_proj.{e}"] = gu_sh
-                rms_map[f"{name}.down_proj.{e}"] = dn_sh
-                camax_map[f"{name}.gate_up_proj.{e}"] = gu_am_sh
-                camax_map[f"{name}.down_proj.{e}"] = dn_am_sh
-    return rms_map, camax_map, {
-        "source": os.path.basename(calib_txt),
-        "n_seqs": n_avail,
-        "seq_len": seq_len,
-        "prefix_len": len(pref),
-        "corpus_tokens": n_avail * seq_len,
-        "total_tokens": n_avail * seq_len,
-        "total_forward_positions": n_avail * (seq_len + len(pref)),
-        "n_recorded_tensors": len(rms_map),
-        "elapsed_s": round(time.time() - t0, 2),
-    }
+    """Thin wrapper over `euq_common.collect_imatrix` returning `(rms_map, camax_map, meta)`."""
+    rms_map, _, camax_map, meta = euq_common.collect_imatrix(
+        model,
+        tokenizer,
+        calib_txt,
+        linears,
+        fused_experts,
+        device,
+        n_seqs=n_seqs,
+        seq_len=seq_len,
+        prefix_ids=prefix_ids,
+        source_label=os.path.basename(calib_txt),
+        collect_amax=False,
+        collect_camax=True,
+        min_seqs=1,
+        log_progress=False,
+    )
+    return rms_map, camax_map, meta
 
 
 def copy_auxiliary_hf_files(model_src: str, model: nn.Module, out_dir: str) -> list[str]:
@@ -1094,6 +530,7 @@ euq-cli inspect model.eukc --json
         err_str = "`n/a (structural CRC32C)`"
     return f"""---
 base_model: {base_model_id}
+base_model_relation: quantized
 library_name: transformers
 pipeline_tag: text-generation
 tags:
@@ -1102,7 +539,7 @@ tags:
 
 # {display_repo}
 
-Quantized with **[eureka-quant](https://github.com/OmenWorks/eureka-quant)** (zero-dependency C11 EUQ v2.1) using **{manifest['tier_label']}** (`{fmt}`).
+Quantized with **[eureka-quant](https://github.com/phenomenon0/eureka-quant)** (zero-dependency C11 EUQ v2.1) using **{manifest['tier_label']}** (`{fmt}`).
 
 ## Checkpoint Summary
 
@@ -1216,8 +653,13 @@ def main():
         shutil.rmtree(tmp_idx_dir, ignore_errors=True)
     model.eval()
 
-    linears = [(n, m) for n, m in model.named_modules() if isinstance(m, nn.Linear) and is_quant_linear(n)]
-    fused_experts = [(n, m) for n, m in model.named_modules() if is_quant_fused_experts(n, m)]
+    linears, fused_experts = discover_quant_targets(model)
+    included_linear_names = [n for n, _ in linears]
+    included_linear_set = set(included_linear_names)
+    excluded_linear_names = [
+        n for n, m in model.named_modules()
+        if isinstance(m, nn.Linear) and n not in included_linear_set
+    ]
     if not linears and not fused_experts:
         raise RuntimeError(
             "No quantizable target modules discovered in model (0 nn.Linear, 0 fused MoE blocks) — refusing empty export."
@@ -1245,41 +687,11 @@ def main():
             }
         elif args.calib_file:
             prefix_ids = tokenizer.encode(args.calib_prefix, add_special_tokens=False) if args.calib_prefix else []
-            dispatched = False
-            if device.type == "cuda":
-                vram_total = torch.cuda.get_device_properties(device).total_memory
-                est_bytes = total_params * 2
-                if est_bytes > int(vram_total * 0.85):
-                    from accelerate import dispatch_model, infer_auto_device_map
-                    from accelerate.hooks import remove_hook_from_submodules
-                    gpu_budget_gib = max(4, int((vram_total / (1 << 30)) * 0.80))
-                    no_split = list(getattr(model, "_no_split_modules", None) or [])
-                    dmap = infer_auto_device_map(
-                        model,
-                        max_memory={device.index or 0: f"{gpu_budget_gib}GiB", "cpu": "512GiB"},
-                        no_split_module_classes=no_split,
-                    )
-                    print(
-                        f"[euq-convert] Model BF16 ({est_bytes/(1<<30):.1f} GiB) > 85% VRAM "
-                        f"({vram_total/(1<<30):.1f} GiB); dispatching hybrid GPU({gpu_budget_gib}GiB)+CPU for calibration.",
-                        flush=True,
-                    )
-                    dispatch_model(model, device_map=dmap)
-                    dispatched = True
-            if not dispatched:
-                model.to(device)
-            rms_map, camax_map, calib_meta = collect_imatrix_from_text(
+            rms_map, camax_map, calib_meta = run_calibration_with_optional_hybrid_dispatch(
                 model, tokenizer, args.calib_file, linears, fused_experts, device,
-                n_seqs=args.calib_seqs, seq_len=args.calib_seq_len, prefix_ids=prefix_ids,
+                n_seqs=args.calib_seqs, seq_len=args.calib_seq_len,
+                prefix_ids=prefix_ids, total_params=total_params,
             )
-            if dispatched:
-                from accelerate.hooks import remove_hook_from_submodules
-                remove_hook_from_submodules(model, recurse=True)
-            model.to("cpu")
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-            elif device.type == "mps" and hasattr(torch, "mps"):
-                torch.mps.empty_cache()
             if args.save_imatrix:
                 os.makedirs(os.path.dirname(os.path.abspath(args.save_imatrix)), exist_ok=True)
                 payload = {f"fit_rms::{k}": v for k, v in rms_map.items()}
@@ -1430,10 +842,7 @@ def main():
         seen_exempt_ptrs: set[int] = set()
         for pname, param in model.named_parameters():
             if pname not in quant_param_names:
-                t_ex = param.detach().cpu().contiguous()
-                if t_ex.data_ptr() in seen_exempt_ptrs:
-                    t_ex = t_ex.clone()
-                seen_exempt_ptrs.add(t_ex.data_ptr())
+                t_ex = _dedup_exempt_tensor(param, seen_exempt_ptrs)
                 _record_export(pname, t_ex)
                 exempt_keys.add(pname)
 
@@ -1506,10 +915,13 @@ def main():
                 def _pack_exp_nv(e_idx: int):
                     rms = rms_map.get(f"{name}.{proj_attr}.{e_idx}")
                     cd_it = 0 if (is_stock or rms is None) else 2
+                    # Single layer of parallelism: outer ThreadPool parallelizes across experts,
+                    # so inner C11 OpenMP runs serially (`n_threads=1`) to avoid oversubscription.
                     r = euq.pack_nvfp4(
                         w3[e_idx], rms, hadamard_blk=hblk, w4a4_mode=1 if args.w4a4 else 0,
                         cd_iters=cd_it, alpha_override=alpha_ovr, u_ridge=0.05,
                         global_scale_override=0.0, keep_dq_ref=bool(args.verify),
+                        n_threads=1,
                     )
                     e_err = 0.0
                     e_sha = ""
@@ -1643,21 +1055,10 @@ def main():
 
         # Pure canonical compressed-tensors quantization_config (ZERO non-standard keys!)
         cfg_dict = cfg.to_dict()
-        ignore_list = [
-            "lm_head",
-            "re:.*embed.*",
-            "re:.*router.*",
-            "re:.*\\.mlp\\.gate$",
-            "re:.*\\.block_sparse_moe\\.gate$",
-            "re:.*vision.*",
-            "re:.*visual.*",
-            "re:.*audio.*",
-            "re:.*hyper_connection.*",
-            "re:^mtp\\..*",
-            "re:.*\\.ple\\..*",
-            "re:.*shared_expert_gate$",
-            "re:.*in_proj_[ab]$",
-        ]
+        ignore_list = euq_graph.build_compressed_tensors_ignore_list(
+            excluded_linear_names=excluded_linear_names,
+            included_linear_names=included_linear_names,
+        )
         input_act_cfg = (
             {
                 "num_bits": 4,
@@ -1845,11 +1246,7 @@ def main():
         seen_exempt_ptrs: set[int] = set()
         for pname, param in model.named_parameters():
             if pname not in quant_param_names:
-                t_ex = param.detach().cpu().contiguous()
-                if t_ex.data_ptr() in seen_exempt_ptrs:
-                    t_ex = t_ex.clone()
-                seen_exempt_ptrs.add(t_ex.data_ptr())
-                exempt_tensors[pname] = t_ex
+                exempt_tensors[pname] = _dedup_exempt_tensor(param, seen_exempt_ptrs)
 
         chan_scales_out: dict[str, torch.Tensor] = {}
         sqnr_vals: list[float] = []
@@ -1946,8 +1343,11 @@ def main():
                     def _pack_exp_eukc(e_idx: int):
                         tname = f"{name}.{proj_attr}.{e_idx}"
                         rms = rms_map.get(tname)
+                        # Single layer of parallelism: outer ThreadPool owns expert concurrency.
                         return euq.pack_eukc_llm(
-                            w3[e_idx], rms, is_q3h=moe_is_q3h, cd_iters=2 if rms is not None else 0, u_ridge=0.05
+                            w3[e_idx], rms, is_q3h=moe_is_q3h,
+                            cd_iters=2 if rms is not None else 0, u_ridge=0.05,
+                            n_threads=1,
                         )
 
                     with ThreadPoolExecutor(max_workers=min(n_workers, n_exp)) as pool:
@@ -1959,6 +1359,9 @@ def main():
                         else:
                             lm4_count += 1
                     del w3, exp_results
+
+            del model, linears, fused_experts
+            gc.collect()
 
             if (args.tier == "12gb" or moe_is_q3h) and is_moe_model and q3h_count == 0:
                 raise RuntimeError(

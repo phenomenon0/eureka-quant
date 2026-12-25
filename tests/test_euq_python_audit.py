@@ -33,12 +33,13 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 
 import euq_graph
+import euq_common
 import euq_convert
 import bench_bf16_models as bench
 
 
 def resolve_or_build_artifacts(lib_arg: str | None, cli_arg: str | None, tmp: Path) -> tuple[Path, Path]:
-    ext = ".dylib" if platform.system() == "Darwin" else ".so"
+    ext = "." + euq_common.shared_lib_ext()
     lib_path = Path(lib_arg) if lib_arg else None
     cli_path = Path(cli_arg) if cli_arg else None
 
@@ -957,6 +958,274 @@ def test_new_p012_moe_tier12_and_fail_closed(tmp: Path, olmoe_dir: Path, calib_t
     print(f"  PASS [NEW-P0.12] Olmoe hist={hist} | Unfused ModuleList hist=12 Q3H + 1 LM4 | fail-closed verified")
 
 
+def test_via_negativa_p1_regressions(tmp: Path, lib_path: Path):
+    print("[VN-P1] ctypes C11 ABI size/offset parity, Accelerate single-arg cleanup, unified target discovery, storage views, lazy fp, & URL...")
+    from safetensors.torch import load_file as st_load_file
+    from safetensors.torch import save_file as st_save_file
+
+    # 1. Compile-checked C11 sizeof + field offsetof parity across all 8 ctypes.Structure classes
+    structs = [
+        ("EuqNvfp4Opts", euq_common.EuqNvfp4Opts),
+        ("EuqNvfp4Matrix", euq_common.EuqNvfp4Matrix),
+        ("EuqBatchOpts", euq_common.EuqBatchOpts),
+        ("EuqBatchResult", euq_common.EuqBatchResult),
+        ("EuqLlmSpec", euq_common.EuqLlmSpec),
+        ("EuqLlmLayout", euq_common.EuqLlmLayout),
+        ("EuqImixOpts", euq_common.EuqImixOpts),
+        ("EuqImixStats", euq_common.EuqImixStats),
+    ]
+    c_lines = [
+        "#include <stddef.h>",
+        "#include <stdio.h>",
+        '#include "euq_imix.h"',
+        "int main(void) {",
+    ]
+    for sname, cls in structs:
+        c_lines.append(f'  printf("SIZE {sname} %zu\\n", sizeof({sname}));')
+        for fname, _ in cls._fields_:
+            c_lines.append(f'  printf("OFF {sname} {fname} %zu\\n", offsetof({sname}, {fname}));')
+    c_lines.append("  return 0;")
+    c_lines.append("}")
+    probe_c = tmp / "abi_probe.c"
+    probe_bin = tmp / "abi_probe"
+    probe_c.write_text("\n".join(c_lines) + "\n", encoding="utf-8")
+    cc = os.environ.get("CC", "cc")
+    subprocess.run(
+        [cc, "-std=c11", f"-I{REPO / 'include'}", str(probe_c), "-o", str(probe_bin)],
+        check=True,
+    )
+    out = subprocess.check_output([str(probe_bin)], text=True)
+    cls_map = dict(structs)
+    checked_fields = 0
+    for ln in out.strip().splitlines():
+        parts = ln.split()
+        if parts[0] == "SIZE":
+            _, sname, sz_s = parts
+            got_sz = ctypes.sizeof(cls_map[sname])
+            assert got_sz == int(sz_s), f"ABI sizeof mismatch on {sname}: py={got_sz} vs C={sz_s}"
+        elif parts[0] == "OFF":
+            _, sname, fname, off_s = parts
+            got_off = getattr(cls_map[sname], fname).offset
+            assert got_off == int(off_s), f"ABI offsetof mismatch on {sname}.{fname}: py={got_off} vs C={off_s}"
+            checked_fields += 1
+    assert checked_fields >= 50, checked_fields
+
+    # 2. Accelerate hybrid dispatch cleanup: single-arg remove_hook_from_submodules(model) + try/finally
+    import types
+
+    hook_calls = []
+
+    def strict_remove_hooks(module):
+        # Intentionally accepts ONLY 1 positional argument (rejects recurse=True!)
+        hook_calls.append(module)
+
+    def fake_infer_auto_device_map(model, max_memory=None, no_split_module_classes=None):
+        assert isinstance(max_memory, dict) and "cpu" in max_memory
+        assert not str(max_memory["cpu"]).startswith("512"), f"Hardcoded 512GiB leaked: {max_memory}"
+        return {"": "cpu"}
+
+    def fake_dispatch_model(model, device_map=None):
+        model.hf_device_map = dict(device_map or {})
+        return model
+
+    fake_acc = types.ModuleType("accelerate")
+    fake_acc.dispatch_model = fake_dispatch_model
+    fake_acc.infer_auto_device_map = fake_infer_auto_device_map
+    fake_acc_hooks = types.ModuleType("accelerate.hooks")
+    fake_acc_hooks.remove_hook_from_submodules = strict_remove_hooks
+
+    class TinyHybridModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Linear(4, 4, bias=False)
+
+        def to(self, *args, **kwargs):
+            return self
+
+    orig_acc = sys.modules.get("accelerate")
+    orig_acc_h = sys.modules.get("accelerate.hooks")
+    orig_mem_info = torch.cuda.mem_get_info
+    orig_collect = euq_convert.collect_imatrix_from_text
+    try:
+        sys.modules["accelerate"] = fake_acc
+        sys.modules["accelerate.hooks"] = fake_acc_hooks
+        torch.cuda.mem_get_info = lambda _dev=None: (1 << 28, 1 << 29)  # 256 MiB free -> forces hybrid dispatch
+
+        # (a) Normal completion cleans hooks with 1 arg and removes hf_device_map
+        euq_convert.collect_imatrix_from_text = lambda *a, **kw: ({}, {}, {"ok": True})
+        hm = TinyHybridModel()
+        euq_convert.run_calibration_with_optional_hybrid_dispatch(
+            hm, None, "dummy.txt", [], [], torch.device("cuda:0"),
+            n_seqs=1, seq_len=4, prefix_ids=[], total_params=1 << 29,
+        )
+        assert len(hook_calls) == 1 and hook_calls[0] is hm
+        assert not hasattr(hm, "hf_device_map")
+
+        # (b) Exception inside calibration STILL cleans hooks in finally!
+        def boom(*_a, **_kw):
+            raise RuntimeError("injected calibration failure")
+
+        euq_convert.collect_imatrix_from_text = boom
+        hm2 = TinyHybridModel()
+        raised = False
+        try:
+            euq_convert.run_calibration_with_optional_hybrid_dispatch(
+                hm2, None, "dummy.txt", [], [], torch.device("cuda:0"),
+                n_seqs=1, seq_len=4, prefix_ids=[], total_params=1 << 29,
+            )
+        except RuntimeError as exc:
+            raised = "injected calibration failure" in str(exc)
+        assert raised, "Expected injected calibration error to propagate"
+        assert len(hook_calls) == 2 and hook_calls[1] is hm2
+        assert not hasattr(hm2, "hf_device_map")
+    finally:
+        torch.cuda.mem_get_info = orig_mem_info
+        euq_convert.collect_imatrix_from_text = orig_collect
+        if orig_acc is None:
+            sys.modules.pop("accelerate", None)
+        else:
+            sys.modules["accelerate"] = orig_acc
+        if orig_acc_h is None:
+            sys.modules.pop("accelerate.hooks", None)
+        else:
+            sys.modules["accelerate.hooks"] = orig_acc_h
+
+    # 3. Unified target discovery & compressed-tensors ignore regex parity across all modern arch paths
+    class MultiArchMock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lm_head = nn.Linear(16, 16, bias=False)
+            self.custom_head = nn.Linear(16, 16, bias=False)
+            self.embed_proj = nn.Linear(16, 16, bias=False)
+            self.mtp = nn.Module()
+            self.mtp.layers = nn.ModuleList([nn.Module()])
+            self.mtp.layers[0].mlp = nn.Module()
+            self.mtp.layers[0].mlp.up_proj = nn.Linear(16, 16, bias=False)
+            self.vision_tower = nn.Module()
+            self.vision_tower.layers = nn.ModuleList([nn.Module()])
+            self.vision_tower.layers[0].proj = nn.Linear(16, 16, bias=False)
+            self.merger = nn.Module()
+            self.merger.proj = nn.Linear(16, 16, bias=False)
+            self.model = nn.Module()
+            lay = nn.Module()
+            lay.self_attn = nn.Module()
+            lay.self_attn.q_proj = nn.Linear(16, 16, bias=False)
+            lay.self_attn.in_proj_a = nn.Linear(16, 16, bias=False)
+            lay.self_attn.in_proj_b = nn.Linear(16, 16, bias=False)
+            lay.mlp = nn.Module()
+            lay.mlp.gate_proj = nn.Linear(16, 16, bias=False)
+            lay.mlp.gate = nn.Linear(16, 4, bias=False)
+            lay.mlp.shared_expert_gate = nn.Linear(16, 1, bias=False)
+            lay.ple = nn.Module()
+            lay.ple.proj = nn.Linear(16, 16, bias=False)
+            lay.per_layer_proj = nn.Linear(16, 16, bias=False)
+            lay.hyper_connection = nn.Module()
+            lay.hyper_connection.proj = nn.Linear(16, 16, bias=False)
+            lay.mtp = nn.Module()
+            lay.mtp.head = nn.Linear(16, 16, bias=False)
+            self.model.layers = nn.ModuleList([lay])
+
+    mock_m = MultiArchMock()
+    g_lin, g_exp = euq_graph.discover_quant_targets(mock_m)
+    b_lin, b_exp = bench.discover_quant_targets(mock_m)
+    c_lin, c_exp = euq_convert.discover_quant_targets(mock_m)
+    g_names = [n for n, _ in g_lin]
+    assert g_names == [n for n, _ in b_lin] == [n for n, _ in c_lin], g_names
+    assert g_names == ["model.layers.0.self_attn.q_proj", "model.layers.0.mlp.gate_proj"], g_names
+    assert len(g_exp) == len(b_exp) == len(c_exp) == 0
+
+    all_lin_names = [n for n, m in mock_m.named_modules() if isinstance(m, nn.Linear)]
+    excl_names = [n for n in all_lin_names if n not in set(g_names)]
+    ign = euq_graph.build_compressed_tensors_ignore_list(
+        excluded_linear_names=excl_names, included_linear_names=g_names
+    )
+    assert "custom_head" in ign, "Non-layer linear outside canonical regexes must be explicitly ignored"
+    for n in excl_names:
+        assert any(euq_graph._matches_ct_ignore_entry(n, p) for p in ign), f"Missed excluded linear: {n}"
+    for n in g_names:
+        assert not any(euq_graph._matches_ct_ignore_entry(n, p) for p in ign), f"Wrongly ignored: {n}"
+    if importlib.util.find_spec("compressed_tensors") is not None:
+        from compressed_tensors.quantization import QuantizationConfig as CtQuantConfig
+        CtQuantConfig.model_validate({
+            "quant_method": "compressed-tensors",
+            "format": "nvfp4-pack-quantized",
+            "quantization_status": "compressed",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {"num_bits": 4, "type": "float", "symmetric": True, "dynamic": False, "strategy": "tensor_group", "group_size": 16},
+                    "input_activations": None,
+                }
+            },
+            "ignore": ign,
+        })
+
+    # Fail-closed if an included linear accidentally collides with an ignore pattern
+    collided = False
+    try:
+        euq_graph.build_compressed_tensors_ignore_list(included_linear_names=["model.layers.0.mlp.gate"])
+    except RuntimeError:
+        collided = True
+    assert collided, "build_compressed_tensors_ignore_list must fail closed on ignore/include collision"
+
+    # 4. Non-zero offset storage-view safety (_dedup_exempt_tensor)
+    base_buf = torch.arange(16, dtype=torch.bfloat16)
+    view_a = base_buf[:8]
+    view_b = base_buf[8:]  # Different data_ptr(), SAME untyped_storage().data_ptr()!
+    assert view_a.data_ptr() != view_b.data_ptr()
+    seen_ptrs: set[int] = set()
+    sd_views = {
+        "a": euq_convert._dedup_exempt_tensor(view_a, seen_ptrs),
+        "b": euq_convert._dedup_exempt_tensor(view_b, seen_ptrs),
+    }
+    st_view_path = tmp / "views_safe.safetensors"
+    st_save_file(sd_views, str(st_view_path))
+    reloaded_views = st_load_file(str(st_view_path), device="cpu")
+    assert torch.equal(reloaded_views["a"], view_a) and torch.equal(reloaded_views["b"], view_b)
+
+    # 5. Lazy checkpoint_fingerprint helper + fail-closed None rejection
+    assert bench.should_compute_checkpoint_fingerprint(None, None, None) is False
+    assert bench.should_compute_checkpoint_fingerprint("a.json", None, None) is True
+    assert bench.should_compute_checkpoint_fingerprint(None, "i.npz", None) is True
+    assert bench.should_compute_checkpoint_fingerprint(None, None, "i.npz") is True
+    bad_prov = {k: "x" for k in bench.APPEND_PROVENANCE_KEYS}
+    bad_prov["checkpoint_fingerprint"] = None
+    bad_payload = {"model_label": "M", "architecture": "A", "methods_order": ["bf16"], "provenance": bad_prov, "results": {"bf16": {}}}
+    rej_none = False
+    try:
+        bench.verify_append_provenance(bad_payload, "M", "A", bad_prov)
+    except SystemExit:
+        rej_none = True
+    assert rej_none, "verify_append_provenance must reject None checkpoint_fingerprint"
+
+    # 6. Swapped MoE routing args + serial vs OpenMP bit-exact packing via euq_common.EuqLib
+    idx_i32 = torch.tensor([[0, 2], [1, 3]], dtype=torch.int32)
+    wts_bf16 = torch.tensor([[0.6, 0.4], [0.7, 0.3]], dtype=torch.bfloat16)
+    i1, w1 = euq_common.normalize_moe_routing_args(idx_i32, wts_bf16)
+    i2, w2 = euq_common.normalize_moe_routing_args(wts_bf16, idx_i32)
+    assert i1.dtype == torch.int64 and i2.dtype == torch.int64
+    assert torch.equal(i1, i2) and torch.equal(w1, w2)
+
+    euq_c = euq_common.EuqLib(str(lib_path))
+    rng = np.random.default_rng(20261225)
+    w_omp = rng.standard_normal((128, 64)).astype(np.float32) * 0.2
+    rms_omp = np.exp(rng.standard_normal(64) * 0.5).astype(np.float32)
+    nv_s = euq_c.pack_nvfp4(w_omp, rms_omp, hadamard_blk=16, cd_iters=1, n_threads=1)
+    nv_p = euq_c.pack_nvfp4(w_omp, rms_omp, hadamard_blk=16, cd_iters=1, n_threads=0)
+    assert np.array_equal(nv_s["qs"], nv_p["qs"]) and np.array_equal(nv_s["scales_u8"], nv_p["scales_u8"])
+    ek_s = euq_c.pack_eukc_llm(w_omp, rms_omp, is_q3h=True, cd_iters=1, n_threads=1)
+    ek_p = euq_c.pack_eukc_llm(w_omp, rms_omp, is_q3h=True, cd_iters=1, n_threads=0)
+    assert np.array_equal(ek_s["packed"], ek_p["packed"])
+
+    # 7. GitHub repo URL regression (phenomenon0/eureka-quant)
+    nb_txt = (REPO / "notebooks/euq_convert_colab.ipynb").read_text(encoding="utf-8")
+    conv_txt = (REPO / "tools/euq_convert.py").read_text(encoding="utf-8")
+    assert "https://github.com/phenomenon0/eureka-quant.git" in nb_txt
+    assert "OmenWorks/eureka-quant" not in nb_txt
+    assert "OmenWorks/eureka-quant" not in conv_txt
+    print(f"  PASS [VN-P1] 8/8 structs ({checked_fields} fields ABI-exact) | Accelerate 1-arg | unified targets | storage-views | OMP bit-exact | URL clean")
+
+
 def main():
     ap = argparse.ArgumentParser(description="EUQ v2.1 Python audit regression & negative-control suite")
     ap.add_argument("--lib", default=os.environ.get("EUQ_LIB_PATH"), help="Path to libeuq_imix.so/.dylib")
@@ -983,8 +1252,9 @@ def main():
         test_p010_provenance_ordering_and_colab(tmp, mistral_dir)
         test_new_p011_opt_in_and_nonce_hardening()
         test_new_p012_moe_tier12_and_fail_closed(tmp, olmoe_dir, calib_txt, lib_path)
+        test_via_negativa_p1_regressions(tmp, lib_path)
 
-    print("\n=== ALL EUQ v2.1 PYTHON AUDIT CONTROLS (P0.1-P0.12) PASSED ===")
+    print("\n=== ALL EUQ v2.1 PYTHON AUDIT CONTROLS (P0.1-P0.12 + VN-P1) PASSED ===")
 
 
 if __name__ == "__main__":
