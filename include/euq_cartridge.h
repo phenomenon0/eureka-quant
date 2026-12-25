@@ -1,4 +1,4 @@
-// quant/euq_cartridge.h — Eureka Universal Quantization Cartridge (`.eukc` v1)
+// include/euq_cartridge.h — Eureka Universal Quantization Cartridge (`.eukc` v1)
 //
 // Zero-dependency, 16 KiB page-aligned `mmap`-able C11 container unifying all 3
 // Eureka v2 repacking & requantization research lanes:
@@ -81,18 +81,18 @@ typedef enum {
   EUQ_FMT_Q8_SPLIT     = 10, // Plane 0: int8[N, K]; Plane 1: f32/f16 scales
   EUQ_FMT_Q4_SPLIT     = 11, // Plane 0: uint4/int4[N, K/2]; Plane 1: group scales/bias
 
-  // Lane 1: LLM Repacking & Requantization (`quant/euq_llm*`)
+  // Lane 1: LLM Repacking & Requantization (`include/euq_llm.h`, `src/euq_llm.c`)
   EUQ_FMT_H4_SWIZZLE   = 20, // Hadamard-rotated 128B warp-swizzled INT4 (+ optional Gate/Up pair)
   EUQ_FMT_Q3H          = 21, // Hadamard-rotated 3-bit (3.25 bpw) sub-4-bit MoE
   EUQ_FMT_NF4_PRMT     = 22, // 0-LDS register-PRMT non-linear NF4 / FP4-E2M1 / E3M0 codebook
   EUQ_FMT_Q25H         = 23, // Hadamard-rotated 2.5-bit ultra-lean MoE
 
-  // Lane 2: Video / Image / Audio DiT & VAE (`quant/euq_dit*`)
+  // Lane 2: Reserved wire format IDs for Video / Image / Audio DiT & VAE
   EUQ_FMT_SVD4_S4      = 30, // W4A4 m16n8k64.s4 swizzled INT4 + rank-r FP16 U/V outlier branch
   EUQ_FMT_SVD4_STEP6   = 31, // EUQ-StepMix: SVD4 base 4-bit + nested +2 bpw refinement plane
   EUQ_FMT_VAE3D_MIX    = 32, // EUQ-VAE3D: temporal-flicker-free 3D Causal VAE / Vocoder plane
 
-  // Lane 3: Multimodal & Perception (`quant/euq_mm*`)
+  // Lane 3: Reserved wire format IDs for Multimodal & Perception
   //   Plane 0: bulk quantized weights [N, K_bulk_pad/2] (INT4) or [N, K_bulk_pad] (INT8)
   //   Plane 1: bulk scales (f32[N * n_groups] or f16[N * n_groups])
   //   Plane 2: dense FP16 hot-channel weights [N, K_hot] (row-major, K_hot 8/16-aligned)

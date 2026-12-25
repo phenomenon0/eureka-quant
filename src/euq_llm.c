@@ -1,4 +1,4 @@
-// quant/euq_llm.c — Pure C11 Implementation of Eureka v2 Novel LLM Repacking,
+// src/euq_llm.c — Pure C11 Implementation of Eureka v2 Novel LLM Repacking,
 // Block-FWHT-64/128, 128B Warp-Swizzled & Pair-Interleaved Split-Plane Packers,
 // Exact CPU Dequantizers & Q8_1 Matvec Oracles, Quality/KL Evaluators,
 // and EUQ-LoopMix Depth/Sensitivity-Aware Mixed-Precision Planners.
@@ -612,7 +612,7 @@ static void quant_group_q25h(const float* x, uint32_t G, uint8_t* lo2_out,
   }
 }
 
-// ---- Bit-Level Lane Packers (bit-exact with quant/euq_llm.cuh!) -------------
+// ---- Bit-Level Lane Packers (`.eukc v1` DP4A-direct wire layout) -----------
 // Pack 32 H4 codes u[0..31] (in [0..15]) into 16 B DP4A-direct uint4
 static void pack32_h4(const uint8_t* u32_in, uint8_t* dst16) {
   for (int w = 0; w < 4; w++) {

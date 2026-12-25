@@ -916,13 +916,17 @@ def main():
                     rms = rms_map.get(f"{name}.{proj_attr}.{e_idx}")
                     cd_it = 0 if (is_stock or rms is None) else 2
                     # Single layer of parallelism: outer ThreadPool parallelizes across experts,
-                    # so inner C11 OpenMP runs serially (`n_threads=1`) to avoid oversubscription.
-                    r = euq.pack_nvfp4(
-                        w3[e_idx], rms, hadamard_blk=hblk, w4a4_mode=1 if args.w4a4 else 0,
-                        cd_iters=cd_it, alpha_override=alpha_ovr, u_ridge=0.05,
-                        global_scale_override=0.0, keep_dq_ref=bool(args.verify),
-                        n_threads=1,
-                    )
+                    # so inner C11 OpenMP runs serially via TLS `set_num_threads(1)`.
+                    prev_nt = euq.get_num_threads()
+                    euq.set_num_threads(1)
+                    try:
+                        r = euq.pack_nvfp4(
+                            w3[e_idx], rms, hadamard_blk=hblk, w4a4_mode=1 if args.w4a4 else 0,
+                            cd_iters=cd_it, alpha_override=alpha_ovr, u_ridge=0.05,
+                            global_scale_override=0.0, keep_dq_ref=bool(args.verify),
+                        )
+                    finally:
+                        euq.set_num_threads(prev_nt)
                     e_err = 0.0
                     e_sha = ""
                     e_sha_gate = ""
@@ -1344,11 +1348,15 @@ def main():
                         tname = f"{name}.{proj_attr}.{e_idx}"
                         rms = rms_map.get(tname)
                         # Single layer of parallelism: outer ThreadPool owns expert concurrency.
-                        return euq.pack_eukc_llm(
-                            w3[e_idx], rms, is_q3h=moe_is_q3h,
-                            cd_iters=2 if rms is not None else 0, u_ridge=0.05,
-                            n_threads=1,
-                        )
+                        prev_nt = euq.get_num_threads()
+                        euq.set_num_threads(1)
+                        try:
+                            return euq.pack_eukc_llm(
+                                w3[e_idx], rms, is_q3h=moe_is_q3h,
+                                cd_iters=2 if rms is not None else 0, u_ridge=0.05,
+                            )
+                        finally:
+                            euq.set_num_threads(prev_nt)
 
                     with ThreadPoolExecutor(max_workers=min(n_workers, n_exp)) as pool:
                         exp_results = list(pool.map(_pack_exp_eukc, range(n_exp)))
@@ -1511,6 +1519,7 @@ def main():
         "provenance": {
             "euq_convert_sha256": euq_graph.sha256_file(__file__),
             "euq_graph_sha256": euq_graph.sha256_file(euq_graph.__file__),
+            "euq_common_sha256": euq_graph.sha256_file(euq_common.__file__),
             "libeuq_imix_sha256": euq_graph.sha256_file(lib_path),
             "torch_version": torch.__version__,
             "transformers_version": transformers.__version__,

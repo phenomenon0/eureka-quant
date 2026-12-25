@@ -404,7 +404,7 @@ Space complexity: O(n) for the output list (and sorting overhead, depending on t
 
 #### EUQ-LoopMix-TURBO — Plain B=1 Verbatim (180 tokens, `eos`)
 
-```text
+````text
 ```python
 def merge_intervals(intervals):
     if not intervals:
@@ -420,7 +420,7 @@ def merge_intervals(intervals):
 ```
 
 Time complexity: O(n log n), dominated by sorting the intervals by start time. After sorting, the merge pass is O(n). Space complexity: O(n) for the output list (and sorting overhead, depending on the implementation).
-```
+````
 
 #### EUQ-iMix-BALANCED — Plain B=1 Verbatim (186 tokens, `eos`)
 

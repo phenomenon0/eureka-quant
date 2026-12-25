@@ -35,7 +35,7 @@ A zero-dependency, little-endian, `mmap`-able binary container designed for mult
    - `--w4a4` export is explicitly disabled for rotated `hadamard16` until transformed activation calibration is wired in the exporter.
 3. **`EUQ-4` (`EUQ_FMT_NF4_PRMT` + `EUQ_CB_LM4`, `4.25 bpw` at `G=64`) & `EUQ-3` (`EUQ_FMT_Q3H` + `EUQ_CB_LM3`, `3.25 bpw` at `G=64`):**
    - Apply the same `iMix` channel scaling, `Block-FWHT-64/128`, and `iMix-CD`, then encode bit-exact `.eukc v1` split planes through the single shared wire encoder `euq_llm_emit_packed_row()`.
-   - Both `EuqNvfp4Opts` (`56 B`) and `EuqImixOpts` (`28 B`) expose `int n_threads` (`0` = default OpenMP team with pre-team scratch pools and `N >= 64` guard; `1` = serial, used inside Python `ThreadPoolExecutor` expert loops to avoid nested thread oversubscription).
+   - Both `EuqNvfp4Opts` (`48 B`) and `EuqImixOpts` (`24 B`) preserve their frozen C11 ABI; per-calling-thread OpenMP concurrency is controlled via thread-local `euq_imix_set_num_threads()` / `euq_imix_get_num_threads()` (`0` = default OpenMP team with pre-team scratch pools and `N >= 64` guard; `1` = serial, used inside Python `ThreadPoolExecutor` expert loops to avoid nested thread oversubscription).
 
 ---
 
@@ -80,7 +80,7 @@ All 5 C11-validated `.eukc v1` LLM formats keep **Plane 1 = FP16 group scales** 
 
 ## 4. Python Exporter & Verification Contract (`tools/`)
 
-`tools/euq_common.py` owns the C11 `ctypes` bindings (`EuqNvfp4Opts` 56 B, `EuqImixOpts` 28 B, `EuqBatchOpts` 48 B, ABI-verified against live C11 `sizeof`/`offsetof` in `tests/test_euq_python_audit.py`), shared-library resolution, and unified calibration (`collect_imatrix` with `try/finally` hook cleanup). `tools/euq_graph.py` owns unified target discovery (`is_quant_linear`, `is_quant_fused_experts`, `discover_quant_targets`), `build_compressed_tensors_ignore_list()`, RMSNorm folding, and fusion-group scale planning.
+`tools/euq_common.py` owns the C11 `ctypes` bindings (`EuqNvfp4Opts` 48 B, `EuqImixOpts` 24 B, `EuqBatchOpts` 48 B, plus thread-local `euq_imix_set_num_threads()`, ABI-verified against live C11 `sizeof`/`offsetof` and guarded mixed-version canaries in `tests/test_euq_python_audit.py`), shared-library resolution, and unified calibration (`collect_imatrix` with `try/finally` hook cleanup). `tools/euq_graph.py` owns unified target discovery (`is_quant_linear`, `is_quant_fused_experts`, `discover_quant_targets`), `build_compressed_tensors_ignore_list()`, RMSNorm folding, and fusion-group scale planning.
 
 For NVFP4 exports, `tools/euq_convert.py --verify` reloads every shard on disk, verifies exact tensor-name/shape/dtype `tensor_meta_sha256` equality, asserts exact equality between disk-reloaded `config.json["quantization_config"]` and intended `qcfg`, checks non-empty `config_groups`, enforces mode-matched `input_global_scale` counts (`0` for W4A16; equal to quantized matrix count for W4A4), and validates against `compressed-tensors` (failing closed unless `--allow-unvalidated-schema` is passed, which stamps `verified: false`).
 
@@ -96,7 +96,7 @@ Cold-builds in `~5 s` with zero Mathlib dependencies (`make OUT=/tmp/eureka-quan
 |---|---:|---|
 | `EurekaQuant.Hadamard` | `9` | `hadamard_symm`, `hadamard_sq` (`H_k^2 = 2^k I`), `hadamard_involution`, `hadamard_dot_inv`, `butterflyStage_comm`, `applyStages_stage_comm`, `applyStages_append_comm`, `applyStages_range_eq_H`, `hadamard_factor_equiv` |
 | `EurekaQuant.QuantBit` | `13` | `pack_unpack_e2m1x2`, `unpack_pack_e2m1x2`, `pack_unpack_dp4a`, `unpack_pack_dp4a`, `ue4m3_{nan_zero,zero,pos,strict_mono,mono}`, `e2m1_{sign_symm,pos_strict_mono,nonzero_injective,bounds}` |
-| `EurekaQuant.EuqCartridge` | `4` | `euq_block_q8_1_48b_layout` (`48 B`, `3 x uint4`), `euq_fwht_norm_and_involutive` (Rademacher + FWHT orthogonality/involution for all `2^k`), `euq_cartridge_contiguous_partition` (16 KiB arena, 256 B pairwise-disjoint spans + 4 negative witnesses), `euq_llm_split_plane_256b_partition` (`G ∈ {64, 128}`, `K % G = 0`, exact `effective_bpw` conservation) |
+| `EurekaQuant.EuqCartridge` | `4` | `euq_block_q8_1_48b_layout` (`48 B`, `3 x uint4`), `euq_fwht_norm_and_involutive` (Rademacher + FWHT orthogonality and forward/inverse composition `H_s^-1 (H_s x) = x` for all `2^k`), `euq_cartridge_contiguous_partition` (16 KiB arena, 256 B pairwise-disjoint spans + 4 negative witnesses), `euq_llm_split_plane_256b_partition` (`G ∈ {64, 128}`, `K % G = 0`, exact `effective_bpw` conservation) |
 | `EurekaQuant.Audit` | Compile gate | Verifies all `26` theorem declarations against `[propext, Classical.choice, Quot.sound]` |
 
 **Scope:** These proofs certify exact algebraic, bit-codec, and layout specifications. They do **not** verify C/CUDA implementation equivalence, FP32 rounding error, coordinate-descent convergence, or end-to-end KL/PPL bounds.

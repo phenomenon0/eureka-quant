@@ -344,6 +344,7 @@ def test_p04_p05_p06_parity_and_hf_roundtrip(tmp: Path, olmoe_dir: Path, calib_t
     man_st = json.loads((out_nv_stock / "euq_manifest.json").read_text())
     expected_status = "PASS" if has_ct else "INCOMPLETE_NO_SCHEMA_VALIDATOR"
     assert man_st["verification"]["status"] == expected_status, man_st["verification"]
+    assert man_st["provenance"]["euq_common_sha256"] == euq_graph.sha256_file(euq_common.__file__)
     assert man_st["calibration"]["prefix_len"] > 0
     assert man_st["calibration"]["corpus_tokens"] == 4 * 16
     assert man_st["calibration"]["total_forward_positions"] == 4 * (16 + man_st["calibration"]["prefix_len"])
@@ -1009,6 +1010,51 @@ def test_via_negativa_p1_regressions(tmp: Path, lib_path: Path):
             assert got_off == int(off_s), f"ABI offsetof mismatch on {sname}.{fname}: py={got_off} vs C={off_s}"
             checked_fields += 1
     assert checked_fields >= 50, checked_fields
+    assert ctypes.sizeof(euq_common.EuqNvfp4Opts) == 48, ctypes.sizeof(euq_common.EuqNvfp4Opts)
+    assert ctypes.sizeof(euq_common.EuqImixOpts) == 24, ctypes.sizeof(euq_common.EuqImixOpts)
+    assert ctypes.sizeof(euq_common.EuqBatchOpts) == 48, ctypes.sizeof(euq_common.EuqBatchOpts)
+
+    # 1b. Mixed-version guarded canary test: 0 bytes written past frozen 48B/24B structs
+    euq_c = euq_common.EuqLib(str(lib_path))
+    rng = np.random.default_rng(20261225)
+    w_can = np.ascontiguousarray(rng.standard_normal((16, 64)).astype(np.float32) * 0.2)
+    rms_can = np.ascontiguousarray(np.exp(rng.standard_normal(64) * 0.5).astype(np.float32))
+
+    nv_buf = (ctypes.c_uint8 * (48 + 32))(*([0xA5] * (48 + 32)))
+    nv_ptr = ctypes.cast(nv_buf, ctypes.POINTER(euq_common.EuqNvfp4Opts))
+    euq_c.lib.euq_nvfp4_opts_default(euq_common.EUQ_NVFP4_EUQ_PLUS, nv_ptr)
+    assert bytes(nv_buf[48:]) == b"\xA5" * 32, "euq_nvfp4_opts_default overwrote past 48B!"
+    nv_ptr.contents.hadamard_blk = 16
+    nv_ptr.contents.cd_iters = 1
+    nv_mat = euq_common.EuqNvfp4Matrix()
+    assert euq_c.lib.euq_nvfp4_quantize(
+        w_can.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 16, 64,
+        rms_can.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), nv_ptr, ctypes.byref(nv_mat),
+    ) == 0
+    euq_c.lib.euq_nvfp4_free(ctypes.byref(nv_mat))
+    assert bytes(nv_buf[48:]) == b"\xA5" * 32, "euq_nvfp4_quantize overwrote past 48B!"
+
+    im_buf = (ctypes.c_uint8 * (24 + 32))(*([0x5A] * (24 + 32)))
+    im_ptr = ctypes.cast(im_buf, ctypes.POINTER(euq_common.EuqImixOpts))
+    euq_c.lib.euq_imix_opts_default(im_ptr)
+    assert bytes(im_buf[24:]) == b"\x5A" * 32, "euq_imix_opts_default overwrote past 24B!"
+    im_ptr.contents.cd_iters = 1
+    sp = euq_common.EuqLlmSpec(
+        euq_common.EUQ_FMT_NF4_PRMT,
+        euq_common.EUQ_TFLAG_HADAMARD | euq_common.EUQ_TFLAG_WARP_SWIZZLE | euq_common.EUQ_TFLAG_SPLIT_PLANE,
+        64, 64, euq_common.EUQ_LLM_RHT_SEED, euq_common.EUQ_CB_LM4,
+    )
+    lay = euq_common.EuqLlmLayout()
+    assert euq_c.lib.euq_llm_mat_layout(ctypes.byref(sp), 16, 64, ctypes.byref(lay)) == 0
+    dst_can = np.empty(int(lay.total_bytes), dtype=np.uint8)
+    assert euq_c.lib.euq_imix_pack_llm_matrix(
+        w_can.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 16, 64,
+        rms_can.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ctypes.byref(sp), im_ptr,
+        dst_can.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), ctypes.c_size_t(dst_can.size),
+        None, None,
+    ) == 0
+    assert bytes(im_buf[24:]) == b"\x5A" * 32, "euq_imix_pack_llm_matrix overwrote past 24B!"
 
     # 2. Accelerate hybrid dispatch cleanup: single-arg remove_hook_from_submodules(model) + try/finally
     import types
@@ -1090,6 +1136,82 @@ def test_via_negativa_p1_regressions(tmp: Path, lib_path: Path):
         else:
             sys.modules["accelerate.hooks"] = orig_acc_h
 
+    # 2b. Real Accelerate CPU-offload fused-expert calibration parity (when accelerate is installed)
+    if importlib.util.find_spec("accelerate") is not None:
+        from accelerate.hooks import attach_align_device_hook_on_blocks, remove_hook_from_submodules
+
+        class _OffloadFusedExperts(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.num_experts = 2
+                self.gate_up_proj = nn.Parameter(torch.randn(2, 16, 8) * 0.1)
+                self.down_proj = nn.Parameter(torch.randn(2, 8, 8) * 0.1)
+                self.act_fn = nn.SiLU()
+
+            def forward(self, hidden_states, top_k_index, top_k_weights):
+                out = torch.zeros_like(hidden_states)
+                for e in range(self.num_experts):
+                    mask = (top_k_index == e).any(dim=-1)
+                    if mask.any():
+                        xs = hidden_states[mask]
+                        g, u = torch.nn.functional.linear(xs, self.gate_up_proj[e]).chunk(2, dim=-1)
+                        out[mask] = torch.nn.functional.linear(self.act_fn(g) * u, self.down_proj[e])
+                return out
+
+        class _OffloadToyMoE(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = nn.Embedding(32, 8)
+                self.model = nn.Module()
+                lay = nn.Module()
+                lay.mlp = nn.Module()
+                lay.mlp.experts = _OffloadFusedExperts()
+                self.model.layers = nn.ModuleList([lay])
+
+            def get_input_embeddings(self):
+                return self.embed
+
+            def forward(self, input_ids, use_cache=False):
+                h = self.embed(input_ids).view(-1, 8)
+                idx = (input_ids.view(-1, 1) % 2).long()
+                wts = torch.ones((h.shape[0], 1), dtype=h.dtype, device=h.device)
+                return self.model.layers[0].mlp.experts(h, idx, wts)
+
+        class _OffloadTok:
+            def encode(self, text, add_special_tokens=False):
+                return [int(x) for x in text.strip().split()]
+
+        torch.manual_seed(20261225)
+        m_ref = _OffloadToyMoE()
+        m_off = copy.deepcopy(m_ref)
+        off_txt = tmp / "offload_calib.txt"
+        off_txt.write_text("1 2 3 4 5 6 7 8\n", encoding="utf-8")
+        lin_r, exp_r = euq_graph.discover_quant_targets(m_ref)
+        rms_r, _, camax_r, _ = euq_common.collect_imatrix(
+            m_ref, _OffloadTok(), str(off_txt), lin_r, exp_r, torch.device("cpu"),
+            n_seqs=1, seq_len=8, collect_camax=True, collect_amax=False,
+        )
+        attach_align_device_hook_on_blocks(
+            m_off,
+            execution_device={"embed": "cpu", "model.layers.0": "cpu"},
+            offload={"embed": False, "model.layers.0": True},
+            offload_buffers=False,
+        )
+        assert m_off.model.layers[0].mlp.experts.gate_up_proj.device.type == "meta"
+        try:
+            lin_o, exp_o = euq_graph.discover_quant_targets(m_off)
+            rms_o, _, camax_o, _ = euq_common.collect_imatrix(
+                m_off, _OffloadTok(), str(off_txt), lin_o, exp_o, torch.device("cpu"),
+                n_seqs=1, seq_len=8, collect_camax=True, collect_amax=False,
+            )
+        finally:
+            remove_hook_from_submodules(m_off)
+        assert set(rms_o.keys()) == set(rms_r.keys()) and len(rms_o) == 4
+        for k in rms_r:
+            np.testing.assert_allclose(rms_o[k], rms_r[k], atol=1e-6, rtol=1e-6)
+            np.testing.assert_allclose(camax_o[k], camax_r[k], atol=1e-6, rtol=1e-6)
+        assert m_off.model.layers[0].mlp.experts.gate_up_proj.device.type == "cpu"
+
     # 3. Unified target discovery & compressed-tensors ignore regex parity across all modern arch paths
     class MultiArchMock(nn.Module):
         def __init__(self):
@@ -1123,6 +1245,9 @@ def test_via_negativa_p1_regressions(tmp: Path, lib_path: Path):
             lay.hyper_connection.proj = nn.Linear(16, 16, bias=False)
             lay.mtp = nn.Module()
             lay.mtp.head = nn.Linear(16, 16, bias=False)
+            lay.Vision = nn.Module()
+            lay.Vision.proj = nn.Linear(16, 16, bias=False)
+            self.model.lm_head = nn.Linear(16, 16, bias=False)
             self.model.layers = nn.ModuleList([lay])
 
     mock_m = MultiArchMock()
@@ -1140,12 +1265,21 @@ def test_via_negativa_p1_regressions(tmp: Path, lib_path: Path):
         excluded_linear_names=excl_names, included_linear_names=g_names
     )
     assert "custom_head" in ign, "Non-layer linear outside canonical regexes must be explicitly ignored"
+    assert "model.lm_head" in ign, "Nested model.lm_head must be explicitly listed (exact-name semantics)"
+    assert "model.layers.0.Vision.proj" in ign, "Mixed-case Vision.proj must be explicitly listed (case-sensitive regex)"
+    assert not euq_graph._matches_ct_ignore_entry("model.lm_head", "lm_head")
+    assert not euq_graph._matches_ct_ignore_entry("model.layers.1.Vision.proj", "re:.*vision.*")
     for n in excl_names:
         assert any(euq_graph._matches_ct_ignore_entry(n, p) for p in ign), f"Missed excluded linear: {n}"
     for n in g_names:
         assert not any(euq_graph._matches_ct_ignore_entry(n, p) for p in ign), f"Wrongly ignored: {n}"
     if importlib.util.find_spec("compressed_tensors") is not None:
         from compressed_tensors.quantization import QuantizationConfig as CtQuantConfig
+        from compressed_tensors.utils.match import _match_name as ct_match_name
+        for n in excl_names:
+            assert any(ct_match_name(n, p) for p in ign), f"compressed_tensors missed excluded linear: {n}"
+        for n in g_names:
+            assert not any(ct_match_name(n, p) for p in ign), f"compressed_tensors wrongly ignored: {n}"
         CtQuantConfig.model_validate({
             "quant_method": "compressed-tensors",
             "format": "nvfp4-pack-quantized",
@@ -1206,15 +1340,19 @@ def test_via_negativa_p1_regressions(tmp: Path, lib_path: Path):
     assert i1.dtype == torch.int64 and i2.dtype == torch.int64
     assert torch.equal(i1, i2) and torch.equal(w1, w2)
 
-    euq_c = euq_common.EuqLib(str(lib_path))
-    rng = np.random.default_rng(20261225)
     w_omp = rng.standard_normal((128, 64)).astype(np.float32) * 0.2
     rms_omp = np.exp(rng.standard_normal(64) * 0.5).astype(np.float32)
+    euq_c.set_num_threads(3)
+    assert euq_c.get_num_threads() == 3
+    euq_c.set_num_threads(0)
+    assert euq_c.get_num_threads() == 0
     nv_s = euq_c.pack_nvfp4(w_omp, rms_omp, hadamard_blk=16, cd_iters=1, n_threads=1)
-    nv_p = euq_c.pack_nvfp4(w_omp, rms_omp, hadamard_blk=16, cd_iters=1, n_threads=0)
+    nv_p = euq_c.pack_nvfp4(w_omp, rms_omp, hadamard_blk=16, cd_iters=1, n_threads=4)
+    assert euq_c.get_num_threads() == 0
     assert np.array_equal(nv_s["qs"], nv_p["qs"]) and np.array_equal(nv_s["scales_u8"], nv_p["scales_u8"])
     ek_s = euq_c.pack_eukc_llm(w_omp, rms_omp, is_q3h=True, cd_iters=1, n_threads=1)
-    ek_p = euq_c.pack_eukc_llm(w_omp, rms_omp, is_q3h=True, cd_iters=1, n_threads=0)
+    ek_p = euq_c.pack_eukc_llm(w_omp, rms_omp, is_q3h=True, cd_iters=1, n_threads=4)
+    assert euq_c.get_num_threads() == 0
     assert np.array_equal(ek_s["packed"], ek_p["packed"])
 
     # 7. GitHub repo URL regression (phenomenon0/eureka-quant)

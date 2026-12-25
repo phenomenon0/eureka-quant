@@ -73,7 +73,6 @@ class EuqNvfp4Opts(ctypes.Structure):
         ("u_ridge", ctypes.c_float),
         ("global_scale_override", ctypes.c_float),
         ("orig_k", ctypes.c_uint64),
-        ("n_threads", ctypes.c_int),
     ]
 
 
@@ -153,7 +152,6 @@ class EuqImixOpts(ctypes.Structure):
         ("cd_iters", ctypes.c_int),
         ("w4a4_mode", ctypes.c_int),
         ("u_ridge", ctypes.c_float),
-        ("n_threads", ctypes.c_int),
     ]
 
 
@@ -182,6 +180,12 @@ class EuqLib:
         self.path = lib_path
         lib = ctypes.CDLL(lib_path)
         self.lib = lib
+
+        lib.euq_imix_set_num_threads.argtypes = [ctypes.c_int]
+        lib.euq_imix_set_num_threads.restype = None
+
+        lib.euq_imix_get_num_threads.argtypes = []
+        lib.euq_imix_get_num_threads.restype = ctypes.c_int
 
         lib.euq_e4m3fn_u_to_f32.argtypes = [ctypes.c_uint8]
         lib.euq_e4m3fn_u_to_f32.restype = ctypes.c_float
@@ -287,6 +291,12 @@ class EuqLib:
         self.e4m3_lut = np.array(
             [float(lib.euq_e4m3fn_u_to_f32(b)) for b in range(127)], dtype=np.float32
         )
+
+    def set_num_threads(self, n_threads: int) -> None:
+        self.lib.euq_imix_set_num_threads(ctypes.c_int(int(n_threads)))
+
+    def get_num_threads(self) -> int:
+        return int(self.lib.euq_imix_get_num_threads())
 
     def rht_signs(self, k: int, seed: int = EUQ_LLM_RHT_SEED) -> np.ndarray:
         arr = np.empty(k, dtype=np.float32)
@@ -440,7 +450,7 @@ class EuqLib:
         u_ridge: float = 0.05,
         global_scale_override: float = 0.0,
         keep_dq_ref: bool = True,
-        n_threads: int = 0,
+        n_threads: int | None = None,
     ) -> dict:
         w_c = np.ascontiguousarray(w_f32, dtype=np.float32)
         n, k = w_c.shape
@@ -469,17 +479,23 @@ class EuqLib:
         opts.u_ridge = float(u_ridge)
         opts.global_scale_override = float(global_scale_override)
         opts.orig_k = int(k)
-        opts.n_threads = int(n_threads)
 
         mat = EuqNvfp4Matrix()
-        rc = self.lib.euq_nvfp4_quantize(
-            w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            ctypes.c_uint64(n),
-            ctypes.c_uint64(k_pad),
-            rms_ptr,
-            ctypes.byref(opts),
-            ctypes.byref(mat),
-        )
+        prev_nt = self.get_num_threads() if n_threads is not None else None
+        if n_threads is not None:
+            self.set_num_threads(int(n_threads))
+        try:
+            rc = self.lib.euq_nvfp4_quantize(
+                w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.c_uint64(n),
+                ctypes.c_uint64(k_pad),
+                rms_ptr,
+                ctypes.byref(opts),
+                ctypes.byref(mat),
+            )
+        finally:
+            if prev_nt is not None:
+                self.set_num_threads(prev_nt)
         if rc != 0:
             raise RuntimeError(f"euq_nvfp4_quantize failed for shape=({n},{k_pad})")
 
@@ -543,7 +559,7 @@ class EuqLib:
         is_q3h: bool = False,
         cd_iters: int = 2,
         u_ridge: float = 0.05,
-        n_threads: int = 0,
+        n_threads: int | None = None,
     ) -> dict:
         w_c = np.ascontiguousarray(w_f32, dtype=np.float32)
         n, k = w_c.shape
@@ -577,25 +593,31 @@ class EuqLib:
         opts.s_max = 16.0
         opts.cd_iters = int(cd_iters if act_rms is not None else 0)
         opts.u_ridge = float(u_ridge)
-        opts.n_threads = int(n_threads)
         if act_rms is None:
             opts.alpha_override = 0.0
 
         dst = np.empty(int(lay.total_bytes), dtype=np.uint8)
         chan_scale = np.ones(k_pad, dtype=np.float32)
         stats = EuqImixStats()
-        rc = self.lib.euq_imix_pack_llm_matrix(
-            w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            ctypes.c_uint64(n),
-            ctypes.c_uint64(k_pad),
-            rms_ptr,
-            ctypes.byref(spec),
-            ctypes.byref(opts),
-            dst.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            ctypes.c_size_t(dst.size),
-            chan_scale.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            ctypes.byref(stats),
-        )
+        prev_nt = self.get_num_threads() if n_threads is not None else None
+        if n_threads is not None:
+            self.set_num_threads(int(n_threads))
+        try:
+            rc = self.lib.euq_imix_pack_llm_matrix(
+                w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.c_uint64(n),
+                ctypes.c_uint64(k_pad),
+                rms_ptr,
+                ctypes.byref(spec),
+                ctypes.byref(opts),
+                dst.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_size_t(dst.size),
+                chan_scale.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.byref(stats),
+            )
+        finally:
+            if prev_nt is not None:
+                self.set_num_threads(prev_nt)
         if rc != 0:
             raise RuntimeError(f"euq_imix_pack_llm_matrix failed for ({n},{k_pad})")
 
@@ -801,6 +823,39 @@ def collect_imatrix(
     exp_dn_camax: dict[str, np.ndarray] = {}
     exp_cnt: dict[str, torch.Tensor] = {}
 
+    def _iter_hf_hooks(hook):
+        if hook is None:
+            return
+        sub = getattr(hook, "hooks", None)
+        if sub is not None:
+            for h in sub:
+                yield from _iter_hf_hooks(h)
+        else:
+            yield hook
+
+    def _resolve_offloaded_param(mod_name: str, mod_obj: nn.Module, param_name: str) -> torch.Tensor:
+        t = getattr(mod_obj, param_name)
+        if t.device.type != "meta":
+            return t
+        parts = mod_name.split(".") if mod_name else []
+        for depth in range(len(parts), -1, -1):
+            prefix = ".".join(parts[:depth])
+            rel = ".".join(parts[depth:] + [param_name]) if depth < len(parts) else param_name
+            try:
+                anc = model if not prefix else model.get_submodule(prefix)
+            except Exception:
+                continue
+            for h in _iter_hf_hooks(getattr(anc, "_hf_hook", None)):
+                wm = getattr(h, "weights_map", None)
+                if wm is not None and rel in wm:
+                    val = wm[rel]
+                    if isinstance(val, torch.Tensor) and val.device.type != "meta":
+                        return val
+        raise RuntimeError(
+            f"Parameter '{mod_name}.{param_name}' is on meta device and could not be "
+            f"resolved from Accelerate weights_map during calibration."
+        )
+
     def make_exp_hook(name: str, mod: nn.Module):
         n_exp = int(mod.num_experts)
         k_gu = int(mod.gate_up_proj.shape[-1])
@@ -836,13 +891,15 @@ def collect_imatrix(
                 cnt = mask[:n_exp].sum(dim=(-1, -2)).cpu().to(torch.int64)
                 exp_cnt[name] += cnt
                 hits = (cnt > 0).nonzero(as_tuple=False).flatten().tolist()
-                gu_w = m_self.gate_up_proj
+                gu_w = _resolve_offloaded_param(name, m_self, "gate_up_proj")
                 for e in hits:
                     _, tok_idx = torch.where(mask[e])
                     xs = hidden_states[tok_idx]
                     xs_f = xs.to(torch.float32)
                     exp_gu_ss_dev[name][e] += xs_f.square().sum(dim=0)
-                    w_e = gu_w[e] if gu_w.device == xs.device else gu_w[e].to(xs.device)
+                    w_e = gu_w[e]
+                    if w_e.device != xs.device or w_e.dtype != xs.dtype:
+                        w_e = w_e.to(device=xs.device, dtype=xs.dtype)
                     g, u = F.linear(xs, w_e).chunk(2, dim=-1)
                     act = (m_self.act_fn(g) * u).to(torch.float32)
                     exp_dn_ss_dev[name][e] += act.square().sum(dim=0)

@@ -26,6 +26,26 @@
 #include <unistd.h>
 #endif
 
+#if defined(EUQ_REQUIRE_OPENMP) && !defined(_OPENMP)
+#error "EUQ_REQUIRE_OPENMP is set, but _OPENMP is not defined by the compiler."
+#endif
+
+#if defined(_MSC_VER)
+static __declspec(thread) int g_imix_tls_num_threads = 0;
+#else
+static _Thread_local int g_imix_tls_num_threads = 0;
+#endif
+
+void euq_imix_set_num_threads(int n_threads) {
+  if (n_threads <= 0) g_imix_tls_num_threads = 0;
+  else if (n_threads > 256) g_imix_tls_num_threads = 256;
+  else g_imix_tls_num_threads = n_threads;
+}
+
+int euq_imix_get_num_threads(void) {
+  return g_imix_tls_num_threads;
+}
+
 // ---- Exact OCP FP4 E2M1 & FP8 E4M3FN Tables ---------------------------------
 
 static const float kFp4E2M1All[16] = {
@@ -618,7 +638,6 @@ void euq_nvfp4_opts_default(EuqNvfp4Mode mode, EuqNvfp4Opts* opts) {
   opts->u_ridge               = 0.05f;
   opts->global_scale_override = 0.0f;
   opts->orig_k                = 0ull;
-  opts->n_threads             = 0;
 }
 
 static uint64_t imix_prng(uint64_t* s) {
@@ -832,7 +851,7 @@ int euq_nvfp4_quantize(const float* W_f32, uint64_t N, uint64_t K,
     else alpha = nvfp4_search_alpha(W_f32, N, K, act_rms, &opts, W_mat);
   }
 
-  int nt_eff = (N >= 64ull) ? imix_resolve_threads(opts.n_threads) : 1;
+  int nt_eff = (N >= 64ull) ? imix_resolve_threads(euq_imix_get_num_threads()) : 1;
 #ifndef _OPENMP
   nt_eff = 1;
 #endif
@@ -1483,7 +1502,6 @@ void euq_imix_opts_default(EuqImixOpts* opts) {
   opts->cd_iters       = 3;
   opts->w4a4_mode      = 0;
   opts->u_ridge        = 0.05f;
-  opts->n_threads      = 0;
 }
 
 typedef struct ImixRowAccum {
@@ -1553,7 +1571,7 @@ int euq_imix_pack_llm_matrix(const float* W_f32, uint64_t N, uint64_t K,
   uint32_t G = spec->group_size;
   uint64_t ng = K / (uint64_t)G;
   int pair_gu = ((spec->flags & EUQ_TFLAG_PAIR_GATE_UP) != 0u);
-  int nt_eff = (!pair_gu && N >= 64ull) ? imix_resolve_threads(opts.n_threads) : 1;
+  int nt_eff = (!pair_gu && N >= 64ull) ? imix_resolve_threads(euq_imix_get_num_threads()) : 1;
 #ifndef _OPENMP
   nt_eff = 1;
 #endif

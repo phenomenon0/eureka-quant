@@ -742,10 +742,25 @@ static void test_eukc_v1_compat(const char* tmp_dir) {
   }
 }
 
-// ---- Suite 3: Serial (n_threads=1) vs OpenMP (n_threads=4) Exact Parity -----
+// ---- Suite 3: Frozen 48B/24B ABI Canary & Serial vs OpenMP Exact Parity -----
+
+#if defined(EUQ_REQUIRE_OPENMP) && !defined(_OPENMP)
+#error "EUQ_REQUIRE_OPENMP is set, but _OPENMP is not defined in test_euq_imix.c."
+#endif
+
+_Static_assert(sizeof(EuqNvfp4Opts) == 48u, "EuqNvfp4Opts ABI must stay 48 bytes");
+_Static_assert(sizeof(EuqImixOpts)  == 24u, "EuqImixOpts ABI must stay 24 bytes");
+_Static_assert(sizeof(EuqBatchOpts) == 48u, "EuqBatchOpts ABI must stay 48 bytes");
+
+static int canary_intact(const uint8_t* buf, size_t len, uint8_t pat) {
+  for (size_t i = 0u; i < len; i++) {
+    if (buf[i] != pat) return 0;
+  }
+  return 1;
+}
 
 static void test_serial_vs_openmp_parity(void) {
-  printf("\n=== Suite 3: Serial (n_threads=1) vs OpenMP (n_threads=4) Exact Parity ===\n");
+  printf("\n=== Suite 3: Frozen 48B/24B ABI Canary & Serial vs OpenMP Exact Parity ===\n");
   const uint64_t N = 128ull, K = 256ull;
   uint64_t rng = 0x20261225ABCDull;
   float* W   = (float*)xmalloc((size_t)(N * K) * sizeof(float));
@@ -755,25 +770,62 @@ static void test_serial_vs_openmp_parity(void) {
     rms[k] = 0.25f + ((k % 17ull == 0ull) ? 14.0f : fabsf(rng_norm(&rng)));
   }
 
-  // 1. euq_nvfp4_quantize (Stock RTN + EUQ-NVFP4+ H16)
+  // 0. Mixed-version ABI canary: verify 0 bytes written past 48B EuqNvfp4Opts / 24B EuqImixOpts
+  {
+    struct { EuqNvfp4Opts opts; uint8_t canary[32]; } nv_box;
+    memset(&nv_box, 0xA5, sizeof nv_box);
+    euq_nvfp4_opts_default(EUQ_NVFP4_EUQ_PLUS, &nv_box.opts);
+    nv_box.opts.hadamard_blk = 16u;
+    nv_box.opts.cd_iters = 1;
+    EuqNvfp4Matrix mc;
+    int rcc = euq_nvfp4_quantize(W, 16ull, 64ull, rms, &nv_box.opts, &mc);
+    CHECK(rcc == 0 && sizeof(EuqNvfp4Opts) == 48u && canary_intact(nv_box.canary, 32u, 0xA5u),
+          "EuqNvfp4Opts frozen 48B ABI canary untouched (0 bytes written past 48B)");
+    euq_nvfp4_free(&mc);
+
+    struct { EuqImixOpts opts; uint8_t canary[32]; } im_box;
+    memset(&im_box, 0x5A, sizeof im_box);
+    euq_imix_opts_default(&im_box.opts);
+    im_box.opts.cd_iters = 1;
+    const EuqLlmSpec sp = {
+      EUQ_FMT_NF4_PRMT, EUQ_TFLAG_HADAMARD | EUQ_TFLAG_WARP_SWIZZLE | EUQ_TFLAG_SPLIT_PLANE,
+      64u, 64u, EUQ_LLM_RHT_SEED, EUQ_CB_LM4
+    };
+    EuqLlmLayout lay;
+    (void)euq_llm_mat_layout(&sp, 16ull, 64ull, &lay);
+    uint8_t* pb = (uint8_t*)xcalloc(1u, (size_t)lay.total_bytes);
+    int rci = euq_imix_pack_llm_matrix(W, 16ull, 64ull, rms, &sp, &im_box.opts,
+                                       pb, (size_t)lay.total_bytes, NULL, NULL);
+    CHECK(rci == 0 && sizeof(EuqImixOpts) == 24u && canary_intact(im_box.canary, 32u, 0x5Au),
+          "EuqImixOpts frozen 24B ABI canary untouched (0 bytes written past 24B)");
+    free(pb);
+
+    euq_imix_set_num_threads(3);
+    int g3 = euq_imix_get_num_threads();
+    euq_imix_set_num_threads(-1);
+    int g0 = euq_imix_get_num_threads();
+    CHECK(g3 == 3 && g0 == 0, "euq_imix_set/get_num_threads TLS control round-trip (3->%d, -1->%d)", g3, g0);
+  }
+
+  // 1. euq_nvfp4_quantize (Stock RTN + EUQ-NVFP4+ H16) via thread-local euq_imix_set_num_threads
   for (int m_idx = 0; m_idx < 2; m_idx++) {
     EuqNvfp4Mode mode = (m_idx == 0) ? EUQ_NVFP4_STOCK_RTN : EUQ_NVFP4_EUQ_PLUS;
-    EuqNvfp4Opts o1, o4;
+    EuqNvfp4Opts o1;
     euq_nvfp4_opts_default(mode, &o1);
     if (mode == EUQ_NVFP4_EUQ_PLUS) { o1.hadamard_blk = 16u; o1.cd_iters = 2; }
-    o4 = o1;
-    o1.n_threads = 1;
-    o4.n_threads = 4;
     EuqNvfp4Matrix m1, m4;
+    euq_imix_set_num_threads(1);
     int rc1 = euq_nvfp4_quantize(W, N, K, rms, &o1, &m1);
-    int rc4 = euq_nvfp4_quantize(W, N, K, rms, &o4, &m4);
+    euq_imix_set_num_threads(4);
+    int rc4 = euq_nvfp4_quantize(W, N, K, rms, &o1, &m4);
+    euq_imix_set_num_threads(0);
     int eq = (rc1 == 0 && rc4 == 0 &&
               m1.global_scale == m4.global_scale &&
               m1.chosen_alpha == m4.chosen_alpha &&
               memcmp(m1.qs, m4.qs, (size_t)(N * (K / 2ull))) == 0 &&
               memcmp(m1.scales, m4.scales, (size_t)(N * (K / 16ull))) == 0 &&
               memcmp(m1.chan_scale, m4.chan_scale, (size_t)K * sizeof(float)) == 0);
-    CHECK(eq, "euq_nvfp4_quantize (%s): n_threads=1 vs n_threads=4 bit-exact",
+    CHECK(eq, "euq_nvfp4_quantize (%s): tls_threads=1 vs 4 bit-exact",
           mode == EUQ_NVFP4_STOCK_RTN ? "STOCK_RTN" : "EUQ_PLUS_H16");
     euq_nvfp4_free(&m1);
     euq_nvfp4_free(&m4);
@@ -783,14 +835,16 @@ static void test_serial_vs_openmp_parity(void) {
   {
     EuqNvfp4Opts o1;
     euq_nvfp4_opts_default(EUQ_NVFP4_EUQ_PLUS, &o1);
-    o1.hadamard_blk = 16u; o1.n_threads = 4;
+    o1.hadamard_blk = 16u;
+    euq_imix_set_num_threads(4);
     EuqNvfp4Matrix ms;
     int rcs = euq_nvfp4_quantize(W, 1ull, 64ull, rms, &o1, &ms);
+    euq_imix_set_num_threads(0);
     CHECK(rcs == 0 && ms.N == 1ull && ms.K == 64ull, "euq_nvfp4_quantize N=1 guard ok");
     euq_nvfp4_free(&ms);
   }
 
-  // 2. euq_imix_pack_llm_matrix (LM4 + Q3H)
+  // 2. euq_imix_pack_llm_matrix (LM4 + Q3H) via thread-local euq_imix_set_num_threads
   const EuqLlmSpec specs[2] = {
     { EUQ_FMT_NF4_PRMT, EUQ_TFLAG_HADAMARD | EUQ_TFLAG_WARP_SWIZZLE | EUQ_TFLAG_SPLIT_PLANE, 64u, 64u, EUQ_LLM_RHT_SEED, EUQ_CB_LM4 },
     { EUQ_FMT_Q3H,      EUQ_TFLAG_HADAMARD | EUQ_TFLAG_WARP_SWIZZLE | EUQ_TFLAG_SPLIT_PLANE, 64u, 64u, EUQ_LLM_RHT_SEED, EUQ_CB_LM3 },
@@ -802,21 +856,21 @@ static void test_serial_vs_openmp_parity(void) {
     uint8_t* b4 = (uint8_t*)xcalloc(1u, (size_t)lay.total_bytes);
     float*   c1 = (float*)xcalloc((size_t)K, sizeof(float));
     float*   c4 = (float*)xcalloc((size_t)K, sizeof(float));
-    EuqImixOpts o1, o4;
+    EuqImixOpts o1;
     euq_imix_opts_default(&o1);
     o1.cd_iters = 2;
-    o4 = o1;
-    o1.n_threads = 1;
-    o4.n_threads = 4;
     EuqImixStats st1, st4;
+    euq_imix_set_num_threads(1);
     int rc1 = euq_imix_pack_llm_matrix(W, N, K, rms, &specs[si], &o1, b1, (size_t)lay.total_bytes, c1, &st1);
-    int rc4 = euq_imix_pack_llm_matrix(W, N, K, rms, &specs[si], &o4, b4, (size_t)lay.total_bytes, c4, &st4);
+    euq_imix_set_num_threads(4);
+    int rc4 = euq_imix_pack_llm_matrix(W, N, K, rms, &specs[si], &o1, b4, (size_t)lay.total_bytes, c4, &st4);
+    euq_imix_set_num_threads(0);
     int eq = (rc1 == 0 && rc4 == 0 &&
               memcmp(b1, b4, (size_t)lay.total_bytes) == 0 &&
               memcmp(c1, c4, (size_t)K * sizeof(float)) == 0 &&
               fabs(st1.weighted_sqnr_db - st4.weighted_sqnr_db) < 1e-9 &&
               fabs(st1.unweighted_sqnr_db - st4.unweighted_sqnr_db) < 1e-9);
-    CHECK(eq, "euq_imix_pack_llm_matrix (%s): n_threads=1 vs n_threads=4 bit-exact (valSQNR=%.3fdB)",
+    CHECK(eq, "euq_imix_pack_llm_matrix (%s): tls_threads=1 vs 4 bit-exact (valSQNR=%.3fdB)",
           si == 0 ? "LM4" : "Q3H", st4.weighted_sqnr_db);
     free(b1); free(b4); free(c1); free(c4);
   }

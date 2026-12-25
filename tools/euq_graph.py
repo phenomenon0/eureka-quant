@@ -86,9 +86,11 @@ def discover_quant_targets(
 
 
 def _matches_ct_ignore_entry(name: str, entry: str) -> bool:
+    """Matches `compressed_tensors.utils.match._match_name` semantics 1:1:
+    `re:` patterns use case-sensitive `re.match`; literals require exact equality."""
     if entry.startswith("re:"):
-        return re.search(entry[3:], name, flags=re.IGNORECASE) is not None
-    return name == entry or name.endswith("." + entry)
+        return re.match(entry[3:], name) is not None
+    return name == entry
 
 
 def build_compressed_tensors_ignore_list(
