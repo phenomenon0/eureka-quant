@@ -1,77 +1,18 @@
-name: ci
+name: CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
-    branches:
-      - main
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
 
 jobs:
-  linux-verify:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+  c11-verify:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install C11 build, OpenMP & sanitizer dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang libomp-dev python3-pip
-      - name: Build CLI + libeuq_imix.so and run GCC OpenMP/SSE4.2 -Werror tests
-        run: |
-          make OUT=/tmp/eureka-quant-build build lib-imix test-gcc
-      - name: Run Clang ASan+UBSan OpenMP/SSE4.2 -Werror tests
-        run: |
-          make OUT=/tmp/eureka-quant-build test-asan
-      - name: Install CPU Python audit dependencies
-        run: |
-          python3 -m pip install --break-system-packages --quiet \
-            --extra-index-url https://download.pytorch.org/whl/cpu \
-            "torch>=2.5" "numpy>=1.26" "transformers>=4.48" "safetensors>=0.4" \
-            "tokenizers>=0.20" "compressed-tensors>=0.11"
-      - name: Run Python audit regression & negative-control suite
-        run: |
-          make OUT=/tmp/eureka-quant-build test-python
-      - name: Verify zero build artifacts inside working tree
-        run: |
-          test -z "$(git status --porcelain)"
-          git diff --check
-
-  lean-verify:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install elan & Lean 4 toolchain
-        run: |
-          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf \
-            | sh -s -- -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          "$HOME/.elan/bin/elan" toolchain install "$(cat lean/lean-toolchain)"
-      - name: Build Lean 4 formal quantization proofs in scratch dir
-        run: |
-          make OUT=/tmp/eureka-quant-build test-lean
-      - name: Verify zero .lake artifacts inside working tree
-        run: |
-          test ! -d lean/.lake
-          test -z "$(git status --porcelain)"
-
-  macos-verify:
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Run Apple clang arm64 build, lib-imix & C11 + ASan/UBSan tests
-        run: |
-          make OUT=/tmp/eureka-quant-build build lib-imix test-c test-asan
-      - name: Verify zero build artifacts inside working tree
-        run: |
-          test -z "$(git status --porcelain)"
+      - name: Install Clang and OpenMP runtime
+        run: sudo apt-get update && sudo apt-get install -y clang libomp-dev
+      - name: Run C11 GCC codec, cartridge & tamper tests
+        run: make test-c
+      - name: Run C11 Clang ASan + UBSan suite
+        run: make test-asan

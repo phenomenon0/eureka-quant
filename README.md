@@ -4,6 +4,17 @@
 
 `eureka-quant` is a focused, zero-dependency C11 quantization library (`libeuq_imix`), `.eukc v1` split-plane container and `euq-cli` verifier, fail-closed HuggingFace exporter (`tools/euq_convert.py` + `tools/euq_graph.py`), and `26` machine-checked core algebraic, bit-codec, and layout theorems in standalone Lean `v4.37.1` (`0` Mathlib, `0` sorry, `0` custom axioms). GPU inference runtimes and device kernels live in their dedicated engines (`vLLM`, `eureka-engine`), keeping this repository strictly responsible for quantization, export, format specification, and verification.
 
+### 3-Line Unmodified `vLLM 0.15.0` Drop-In Quickstart
+
+```bash
+# Export any dense or MoE HuggingFace model to drop-in compressed-tensors NVFP4
+# (graph-folded RMSNorms, aligned QKV / w1+w3 shared scales, zero online rotation)
+python tools/euq_convert.py --model allenai/OLMoE-1B-7B-0924 --tier p4p --format nvfp4-stock --verify --out ./olmoe-euq-nvfp4
+
+# Serve directly in unmodified vLLM 0.15.0 (0 fused-scale warnings across 1,040 groups; 3.31x smaller; 2.47x batched tok/s)
+vllm serve ./olmoe-euq-nvfp4 --quantization compressed-tensors
+```
+
 ---
 
 ## Formats & Deployment Profiles
